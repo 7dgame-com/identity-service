@@ -18,7 +18,7 @@ const payloadSchema = z.object({
   userAgent: z.string().max(2048).nullable().optional(),
   source: z.string().min(1).max(64).default("legacy-backend"),
   traceId: z.string().max(128).nullable().optional(),
-  metadata: z.record(z.unknown()).nullable().optional()
+  metadata: z.record(z.string(), z.unknown()).nullable().optional()
 });
 
 export type LoginAuditPayload = z.infer<typeof payloadSchema>;

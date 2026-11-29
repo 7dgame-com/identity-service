@@ -13,7 +13,7 @@ const emailChangeNativePaths = ["/v1/email/send-change-confirmation", "/v1/email
 const sendVerificationSchema = z.object({
   email: z.string().trim().email(),
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyEmailSchema = z.object({
@@ -24,7 +24,7 @@ const verifyEmailSchema = z.object({
 
 const sendChangeConfirmationSchema = z.object({
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyChangeConfirmationSchema = z.object({

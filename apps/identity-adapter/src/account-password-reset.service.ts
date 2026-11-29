@@ -16,7 +16,7 @@ import { validatePasswordPolicy } from "./password-policy.js";
 const requestResetSchema = z.object({
   email: z.string().trim().email(),
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyCodeSchema = z.object({
