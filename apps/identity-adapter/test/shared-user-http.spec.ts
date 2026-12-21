@@ -9,6 +9,7 @@ import { AccountLifecycleOperationRepository } from "../src/account-lifecycle-op
 import { IdentitySessionRepository } from "../src/identity-session.repository.js";
 import { LegacySessionRevocationService } from "../src/legacy-session-revocation.service.js";
 import { JwtIssuerService } from "../src/jwt-issuer.service.js";
+import { RedisClient } from "../src/invitation-redis.reader.js";
 import * as commands from "../src/shared-user-commands.js";
 
 const path = "/internal/shared-user/execute";
@@ -50,6 +51,9 @@ describe("shared user ingress", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.stubEnv("IDENTITY_IAM_INTERNAL_API_TOKEN", secret);
+    vi.stubEnv("IDENTITY_INVITATION_REDIS_URL", "redis://127.0.0.1:6379/1");
+    vi.spyOn(RedisClient.prototype, "connect").mockResolvedValue(undefined);
+    vi.spyOn(RedisClient.prototype, "command").mockResolvedValue(null);
     vi.stubEnv("LEGACY_WRITE_DB_HOST", "127.0.0.1");
     vi.stubEnv("LEGACY_WRITE_DB_USER", "test");
     vi.stubEnv("IDENTITY_ACCOUNT_LIFECYCLE_ENABLED", "true");
@@ -86,6 +90,19 @@ describe("shared user ingress", () => {
     await api.post("/v1/plugin-user/update-user").set("X-Identity-Internal-Token", secret).send(body).expect(401);
     expect(commands.executeSharedCommand).not.toHaveBeenCalled();
     expect(ledger.reserveShared).not.toHaveBeenCalled();
+  });
+
+  it("rejects revoked user tokens before dispatching internal, direct and plugin requests", async () => {
+    const api = await start();
+    vi.mocked(RedisClient.prototype.command).mockResolvedValue("1");
+    await api.post(path).set(internal).send(envelope).expect(401);
+    await api.post("/" + action).set(internal).send(body).expect(401);
+    await api.get("/v1/email/status").set(internal).expect(401);
+    await api.post("/v1/password/change").set(internal).send({}).expect(401);
+    await api.post("/internal/iam/plugin/verify-token").send({ token: token.slice(7) }).expect(401);
+    expect(RedisClient.prototype.command).toHaveBeenCalledTimes(5);
+    expect(ledger.reserveShared).not.toHaveBeenCalled();
+    expect(commands.executeSharedCommand).not.toHaveBeenCalled();
   });
 
   it("uses the same reservation across both entrances and never stores the input", async () => {

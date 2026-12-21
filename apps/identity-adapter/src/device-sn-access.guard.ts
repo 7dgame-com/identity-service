@@ -1,12 +1,27 @@
-import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from "@nestjs/common";
+import { CanActivate, ExecutionContext, Inject, Injectable, UnauthorizedException } from "@nestjs/common";
+import { loadConfig } from "./config.js";
 import { denyDeviceSnCredentialDerivation } from "./device-sn-source.js";
 import { JwtIssuerService } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader } from "./legacy-identity.reader.js";
+import { sharedSessionVersion } from "./shared-session-version.js";
+
+// These handlers do not use a user JWT. A stale Authorization header must not
+// block signing back in, refreshing with a valid refresh token or recovering an account.
+const anonymous = new Set([
+  "/v1/auth/login", "/v1/auth/refresh", "/v1/auth/logout", "/v1/auth/register",
+  "/v1/wechat/register", "/v1/wechat/qrcode", "/v1/wechat/refresh",
+  "/v1/password/request-reset", "/v1/password/verify-code", "/v1/password/reset",
+  "/v1/plugin-user/check-invitation", "/v1/plugin-user/register", "/v1/plugin-user/register-send-code"
+]);
 
 /** Applies to every HTTP surface, including legacy-proxy account endpoints. */
 @Injectable()
 export class DeviceSnAccessGuard implements CanActivate {
-  constructor(private readonly jwtIssuer: JwtIssuerService, private readonly legacyReader: LegacyIdentityReader) {}
+  private readonly config = loadConfig();
+  constructor(
+    @Inject(JwtIssuerService) private readonly jwtIssuer: JwtIssuerService,
+    @Inject(LegacyIdentityReader) private readonly legacyReader: LegacyIdentityReader
+  ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<{
@@ -16,11 +31,22 @@ export class DeviceSnAccessGuard implements CanActivate {
     const path = (request.path ?? request.url ?? "").split("?")[0].replace(/\/+$/, "").toLowerCase();
     const tokens = [request.headers.authorization?.match(/^Bearer\s+(.+)$/i)?.[1]];
     if (path === "/internal/iam/plugin/verify-token" && typeof request.body?.token === "string") tokens.push(request.body.token);
-    for (const token of tokens) {
-      if (!token || !hasDeviceSource(token)) continue;
+    const checkVersion = this.config.sharedWritePhase !== "off" && !anonymous.has(path) &&
+      (path.startsWith("/v1/") || path.startsWith("/internal/shared-user/") ||
+        path.startsWith("/internal/iam/plugin/") || path === "/authorize" || path === "/userinfo");
+    for (const raw of tokens) {
+      const token = checkVersion ? raw?.trim() : raw;
+      if (!token) continue;
+      const device = hasDeviceSource(token);
+      if (!device && !checkVersion) continue;
       let claims;
       try { claims = this.jwtIssuer.verifyAccessToken(token); }
-      catch { throw new UnauthorizedException({ code: "DEVICE_SN_SOURCE_INVALID", message: "Device access token is invalid." }); }
+      catch {
+        if (!device) throw new UnauthorizedException();
+        throw new UnauthorizedException({ code: "DEVICE_SN_SOURCE_INVALID", message: "Device access token is invalid." });
+      }
+      if (checkVersion) await sharedSessionVersion(this.config, claims.uid, claims.sessionVersion ?? 0);
+      if (!device) continue;
       if (!claims.deviceSnId || claims.authMethod !== "device_sn") {
         throw new UnauthorizedException({ code: "DEVICE_SN_SOURCE_INVALID", message: "Device access token source is incomplete." });
       }

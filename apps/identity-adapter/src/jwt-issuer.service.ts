@@ -4,6 +4,7 @@ import { Injectable, ServiceUnavailableException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
 import type { LegacyUserReadModel } from "./legacy-identity.reader.js";
 import { assertDeviceSnAccount, deviceSnClaims, deviceSnSource, type DeviceSnSource } from "./device-sn-source.js";
+import { jwtSessionVersion, storedSessionVersion } from "./shared-session-version.js";
 
 export interface IssuedAccessToken {
   accessToken: string;
@@ -15,6 +16,7 @@ export interface VerifiedAccessToken {
   uid: number;
   username: string | null;
   sessionId: string | null;
+  sessionVersion?: number;
   roles: string[];
   authMethod?: "device_sn";
   deviceSnId?: number;
@@ -61,6 +63,7 @@ export class JwtIssuerService {
       exp: seconds(expiresAt)
     };
 
+    if (this.config.sharedWritePhase !== "off") payload.session_version = storedSessionVersion(sessionId);
     if (this.config.jwt.audience) {
       payload.aud = this.config.jwt.audience;
     }
@@ -215,6 +218,7 @@ export class JwtIssuerService {
       uid,
       username: typeof payload.username === "string" ? payload.username : null,
       sessionId: typeof payload.session_id === "string" ? payload.session_id : null,
+      ...(shared ? { sessionVersion: jwtSessionVersion(payload.session_version) } : {}),
       roles: Array.isArray(payload.roles) ? payload.roles.filter((role): role is string => typeof role === "string") : [],
       ...(source ?? {})
     };
