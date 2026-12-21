@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Inject, Injectable, UnauthorizedException } from "@nestjs/common";
+import { CanActivate, ExecutionContext, ForbiddenException, Inject, Injectable, UnauthorizedException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
 import { denyDeviceSnCredentialDerivation } from "./device-sn-source.js";
 import { JwtIssuerService } from "./jwt-issuer.service.js";
@@ -47,6 +47,8 @@ export class DeviceSnAccessGuard implements CanActivate {
       }
       if (checkVersion) await sharedSessionVersion(this.config, claims.uid, claims.sessionVersion ?? 0);
       if (!device) continue;
+      // A device is never an author. Do not query its binding on a human-only endpoint.
+      if (path === "/internal/session/subject") throw new ForbiddenException();
       if (!claims.deviceSnId || claims.authMethod !== "device_sn") {
         throw new UnauthorizedException({ code: "DEVICE_SN_SOURCE_INVALID", message: "Device access token source is incomplete." });
       }

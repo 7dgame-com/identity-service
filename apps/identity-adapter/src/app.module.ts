@@ -27,6 +27,7 @@ import { IamService } from "./iam.service.js";
 import { IdentityController } from "./identity.controller.js";
 import { IdentitySessionRepository } from "./identity-session.repository.js";
 import { InternalAuthController } from "./internal-auth.controller.js";
+import { InternalSessionController } from "./internal-session.controller.js";
 import { InvitationDiagnosticsController } from "./invitation-diagnostics.controller.js";
 import { InvitationDiagnosticsService } from "./invitation-diagnostics.service.js";
 import { InvitationIdentityRepository } from "./invitation-identity.repository.js";
@@ -75,6 +76,7 @@ import { UsageBillingService } from "./usage-billing.service.js";
     AccountLifecycleController,
     InvitationDiagnosticsController,
     InternalAuthController,
+    InternalSessionController,
     IamController,
     IamRoleWriteController,
     IamOrganizationWriteController,

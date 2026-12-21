@@ -163,7 +163,7 @@ export class JwtIssuerService {
     }
   }
 
-  verifyAccessToken(token: string): VerifiedAccessToken {
+  verifyAccessToken(token: string, { requireSession = false } = {}): VerifiedAccessToken {
     const parts = token.split(".");
     const shared = this.config.sharedWritePhase !== "off";
     if (shared && parts.length !== 3) throw new Error("invalid token format");
@@ -179,7 +179,13 @@ export class JwtIssuerService {
 
     const signingInput = `${encodedHeader}.${encodedPayload}`;
     const signature = Buffer.from(encodedSignature, "base64url");
-    const valid = verify("sha256", Buffer.from(signingInput), { key: this.publicKey(), dsaEncoding: "ieee-p1363" }, signature);
+    let key;
+    try { key = this.publicKey(); }
+    catch (error) {
+      if (!requireSession) throw error;
+      throw new ServiceUnavailableException("Token verification key unavailable.");
+    }
+    const valid = verify("sha256", Buffer.from(signingInput), { key, dsaEncoding: "ieee-p1363" }, signature);
     if (!valid) {
       throw new Error("invalid token signature");
     }
@@ -187,6 +193,13 @@ export class JwtIssuerService {
     const payload = parseJwtPart(encodedPayload);
     const source = deviceSnClaims(payload);
     const now = seconds(new Date());
+    // Service-to-service callers need an actual user access token. An OIDC ID
+    // token can share the signing key and issuer but carries no login session.
+    if (requireSession && (!Number.isSafeInteger(payload.uid) || payload.sub !== String(payload.uid) ||
+        typeof payload.session_id !== "string" || !payload.session_id.trim() ||
+        !Number.isSafeInteger(payload.iat) || Number(payload.iat) > now || !Number.isSafeInteger(payload.exp))) {
+      throw new Error("invalid session claims");
+    }
     if (shared && (!Number.isSafeInteger(payload.exp) ||
         (payload.iat !== undefined && (typeof payload.iat !== "number" || payload.iat > now + 10)) ||
         (payload.nbf !== undefined && typeof payload.nbf !== "number") ||

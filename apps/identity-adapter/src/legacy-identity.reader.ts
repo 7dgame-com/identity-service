@@ -215,6 +215,22 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     }
   }
 
+  /** One authoritative read. A missing or disabled account is distinct from an active user with no memberships. */
+  async activeSessionOrganizations(userId: number): Promise<number[] | null> {
+    if (!this.pool) throw new ServiceUnavailableException();
+    const rows = await this.query<RowDataPacket[]>(
+      `SELECT DISTINCT o.id AS organizationId
+         FROM user u
+         LEFT JOIN user_organization uo ON uo.user_id = u.id
+         LEFT JOIN organization o ON o.id = uo.organization_id
+        WHERE u.id = ? AND u.status = 10
+        ORDER BY o.id`,
+      [userId]
+    );
+    if (!rows.length) return null;
+    return rows.flatMap(row => row.organizationId === null ? [] : [positiveSafeInteger(row.organizationId, "organizationId")]);
+  }
+
   async getUserById(id: number): Promise<LegacyUserReadModel | null> {
     if (!this.pool) {
       return null;

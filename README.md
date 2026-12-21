@@ -130,6 +130,28 @@ Safety rules:
 - `/api-auth` must not be captured by a broader `/api` reverse proxy route.
 - Phase 4 does not migrate registration, password reset, email, invitations, or billing.
 
+## Internal session lookup for AIUI
+
+AIUI calls `GET /internal/session/subject` on the private Identity origin with the
+author's `Authorization: Bearer <access-token>` and a single `X-AIUI-Service-Key`.
+Keep this endpoint off the public gateway. Never log headers or cache replies.
+Only the dedicated `AIUI_SERVICE_KEY` is accepted (32–256 printable ASCII bytes
+without spaces, unset by default). Provision the same key on both Identity nodes
+and the AIUI service through a secret manager. Keep it separate from IAM keys.
+
+This endpoint requires `IDENTITY_SHARED_WRITE_PHASE=access`, a configured JWT
+issuer and audience, the existing verification key, and the session-version
+Redis instance selected by `IDENTITY_INVITATION_REDIS_URL`. Use the authoritative
+business database in `LEGACY_DB_*` with read access to `user`, `user_organization`
+and `organization`. Identity validates the session and reads current memberships
+directly. No XR API calls or database migrations are required.
+
+A valid human login returns only `{ "userId": 7, "sessionKind": "human", "organizationIds": [2, 5] }`.
+Invalid, revoked or disabled sessions return 401. Device sessions and incorrect
+service credentials return 403. Unavailable backing stores or disabled
+configuration return 503. A user's access token follows the platform's normal
+expiry and session-version rules, including after refresh-token logout.
+
 ## Plugin User Readonly Primary Read
 
 `GET /v1/plugin-user/users` is a compatibility endpoint for the existing user

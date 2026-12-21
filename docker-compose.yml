@@ -59,6 +59,9 @@ services:
     environment:
       PORT: 8086
       IDENTITY_READONLY_MODE: "true"
+      IDENTITY_SHARED_WRITE_PHASE: ${IDENTITY_SHARED_WRITE_PHASE:-off}
+      IDENTITY_INVITATION_REDIS_URL: ${IDENTITY_INVITATION_REDIS_URL:-}
+      AIUI_SERVICE_KEY: ${AIUI_SERVICE_KEY:-}
       IDENTITY_CORS_ORIGINS: ${IDENTITY_CORS_ORIGINS:-http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3004,http://localhost:3005,http://localhost:3008}
       LEGACY_DB_HOST: ${LEGACY_DB_HOST:-host.docker.internal}
       LEGACY_DB_PORT: ${LEGACY_DB_PORT:-3306}
