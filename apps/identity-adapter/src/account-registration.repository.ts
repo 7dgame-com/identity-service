@@ -4,6 +4,7 @@ import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mys
 import { loadConfig } from "./config.js";
 import { hashLegacyPassword } from "./legacy-password.js";
 import { LegacyUserReadModel } from "./legacy-identity.reader.js";
+import { hasExistingAccountData } from "./shared-user-permissions.js";
 
 export interface NativeRegisterInput {
   username: string;
@@ -109,6 +110,12 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
       [username, authKey, passwordHash, email, 10, now, now]
     );
     const userId = Number(result.insertId);
+    if (this.config.sharedWritePhase !== "off" && await hasExistingAccountData(connection, userId)) {
+      throw new NativeRegistrationError(409, {
+        code: "REGISTRATION_ACCOUNT_CONFLICT",
+        message: "无法创建账号，请重试"
+      });
+    }
 
     await connection.execute(`INSERT INTO user_info (user_id) VALUES (?)`, [userId]);
     await connection.execute(

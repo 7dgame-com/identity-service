@@ -228,7 +228,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
               ui.info AS userInfo
          FROM user u
     LEFT JOIN user_info ui ON ui.user_id = u.id
-        WHERE u.id = ?
+        WHERE u.id = ?${this.config.sharedWritePhase !== "off" ? " ORDER BY ui.id ASC" : ""}
         LIMIT 1`,
       [id]
     );

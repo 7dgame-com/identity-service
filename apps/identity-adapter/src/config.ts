@@ -255,6 +255,7 @@ export const configSchema = z.object({
     maxKeys: numberFromEnv.default(5000)
   }),
   emailDelivery: z.object({
+    sharedRelay: boolFromEnv.default(false),
     webhookUrl: optionalStringFromEnv,
     webhookToken: optionalStringFromEnv
   }),
@@ -517,6 +518,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): IdentityConfig
       maxKeys: env.IDENTITY_INVITATION_REDIS_MAX_KEYS
     },
     emailDelivery: {
+      sharedRelay: env.IDENTITY_SHARED_MAIL_RELAY_ENABLED,
       webhookUrl: env.IDENTITY_EMAIL_WEBHOOK_URL,
       webhookToken: env.IDENTITY_EMAIL_WEBHOOK_TOKEN
     },

@@ -27,6 +27,19 @@ export async function directRoles(conn: PoolConnection, id: number): Promise<str
   return rows.map(row => row.name);
 }
 
+// Call after inserting the new user and before creating any dependent rows.
+// Reject a reused id rather than deleting or adopting historical data.
+export async function hasExistingAccountData(conn: PoolConnection, id: number): Promise<boolean> {
+  if (!Number.isSafeInteger(id) || id <= 0) return true;
+  const exists = async (sql: string, value: string | number) => {
+    const [rows] = await conn.query<RowDataPacket[]>(sql, [value]);
+    return rows.length > 0;
+  };
+  return await exists("SELECT 1 FROM auth_assignment WHERE user_id=? LIMIT 1 FOR UPDATE", String(id)) ||
+    await exists("SELECT 1 FROM user_organization WHERE user_id=? LIMIT 1 FOR UPDATE", id) ||
+    await exists("SELECT 1 FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE", id);
+}
+
 export const roleLevels = new Map([["user", 1], ["manager", 2], ["admin", 3], ["root", 4]]);
 export const highestLevel = (roles: string[]) => roles.reduce((n, role) => Math.max(n, roleLevels.get(role) ?? 0), 0);
 

@@ -4,7 +4,7 @@ import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/prom
 import { hashLegacyPassword } from "./legacy-password.js";
 import { validatePasswordPolicy, type PasswordPolicyContext } from "./password-policy.js";
 import {
-  authorizeSharedPermission, directRoles, highestLevel, lockUser, roleLevels, type SharedUserRow
+  authorizeSharedPermission, directRoles, hasExistingAccountData, highestLevel, lockUser, roleLevels, type SharedUserRow
 } from "./shared-user-permissions.js";
 
 export { authorizeSharedPermission };
@@ -63,8 +63,9 @@ function passwordErrors(value: unknown, account: PasswordPolicyContext) {
 
 async function ensureProfile(conn: PoolConnection, id: number) {
   // The user row is locked first. Older schemas have a non-unique user_info.user_id.
-  const [profile] = await rows(conn, "SELECT id FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE", id);
-  if (!profile) await write(conn, "INSERT INTO user_info(user_id) VALUES (?)", id);
+  const [profile] = await rows(conn, "SELECT id FROM user_info WHERE user_id=? ORDER BY id ASC LIMIT 1 FOR UPDATE", id);
+  if (profile) return profile.id;
+  return (await write(conn, "INSERT INTO user_info(user_id) VALUES (?)", id)).insertId;
 }
 function organizations(conn: PoolConnection, id: number) {
   return rows(conn, `SELECT o.id,o.name,o.title FROM organization o JOIN user_organization u ON o.id=u.organization_id
@@ -97,10 +98,9 @@ async function updateProfile({ conn, actor, roles, body }: Context): Promise<Res
     changes.avatar_id = avatar || null;
   }
   await write(conn, "UPDATE user SET nickname=?,updated_at=? WHERE id=?", nickname, now(), actor.id);
-  await ensureProfile(conn, actor.id);
-  const [record] = await rows(conn, "SELECT id FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE", actor.id);
-  if (Object.keys(changes).length) await write(conn, "UPDATE user_info SET ? WHERE id=?", changes, record.id);
-  const [profile] = await rows(conn, "SELECT info,avatar_id,gold,points FROM user_info WHERE id=? FOR UPDATE", record.id);
+  const profileId = await ensureProfile(conn, actor.id);
+  if (Object.keys(changes).length) await write(conn, "UPDATE user_info SET ? WHERE id=?", changes, profileId);
+  const [profile] = await rows(conn, "SELECT info,avatar_id,gold,points FROM user_info WHERE id=? FOR UPDATE", profileId);
   const [avatar] = profile.avatar_id
     ? await rows(conn, "SELECT id,md5,type,url,filename,size,`key` FROM file WHERE id=?", profile.avatar_id) : [];
   let info = profile.info;
@@ -173,10 +173,7 @@ async function insertAccount(conn: PoolConnection, body: Body, username: string,
     username, nickname: optional(body.nickname), email: optional(body.email), password_hash: await hashLegacyPassword(str(body.password)),
     auth_key: randomBytes(24).toString("base64url"), status: Number(body.status ?? 10), created_at: time, updated_at: time
   });
-  if ((await rows(conn, "SELECT item_name FROM auth_assignment WHERE user_id=? LIMIT 1 FOR UPDATE", String(id))).length ||
-      (await rows(conn, "SELECT user_id FROM user_organization WHERE user_id=? LIMIT 1 FOR UPDATE", id)).length) {
-    throw new Error("Existing grants found");
-  }
+  if (await hasExistingAccountData(conn, id)) throw new Error("Existing account data found");
   await write(conn, "INSERT INTO user_info(user_id) VALUES (?)", id);
   await grantRoles(conn, id, role, []);
   if (ids.length) await replaceMembership(conn, id, ids);

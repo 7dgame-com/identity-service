@@ -1,5 +1,7 @@
 import mysql, { type Pool, type PoolConnection, type RowDataPacket } from "mysql2/promise";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { AccountRegistrationRepository } from "../src/account-registration.repository.js";
+import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
 import { executeSharedCommand, authorizeSharedPermission } from "../src/shared-user-commands.js";
 import { verifyLegacyPassword } from "../src/legacy-password.js";
 
@@ -50,6 +52,10 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
       for (const sql of ddl) await setup.query(sql);
       await setup.query(`INSERT INTO user(id,username) VALUES (1,'owner'),(2,'admin'),(3,'manager'),(4,'learner'),(5,'external'),(6,'daisy')`);
       await setup.query("INSERT INTO user_info(user_id,gold,points) VALUES (4,11,9)");
+      for (const id of [107, 106, 105, 104, 103, 102, 101]) {
+        await setup.execute("INSERT INTO user_info(id,user_id,info,gold,points) VALUES (?,6,?,?,?)",
+          [id, JSON.stringify({ original: id }), id, id]);
+      }
       await setup.query("INSERT INTO file(id,url) VALUES (8,'avatar')");
       await setup.query("INSERT INTO work VALUES (1,4),(2,5)");
       await setup.query("INSERT INTO organization(id,title,name) VALUES(1,'A','alpha'),(2,'B','beta')");
@@ -64,6 +70,14 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         await setup.query("INSERT INTO auth_item_child VALUES ('admin',?)", [name]);
       }
     } finally { setup.release(); }
+    vi.stubEnv("IDENTITY_SHARED_WRITE_PHASE", "accounts");
+    for (const prefix of ["LEGACY_DB", "LEGACY_WRITE_DB"]) {
+      vi.stubEnv(prefix + "_HOST", "127.0.0.1");
+      vi.stubEnv(prefix + "_PORT", String(port));
+      vi.stubEnv(prefix + "_NAME", "shared_commands_test");
+      vi.stubEnv(prefix + "_USER", process.env.IDENTITY_DB_USER ?? "root");
+      vi.stubEnv(prefix + "_PASSWORD", process.env.IDENTITY_DB_PASSWORD);
+    }
   });
 
   beforeEach(async () => {
@@ -79,7 +93,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
   });
   afterAll(async () => {
     try { if (created) await pool.query("DROP DATABASE shared_commands_test"); }
-    finally { await pool?.end(); }
+    finally { vi.unstubAllEnvs(); await pool?.end(); }
   });
 
   it("A01 updates only the caller, preserves balances and creates no duplicate profile", async () => {
@@ -92,6 +106,21 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect((await command("v1/auth/touch", 5, { id: 6 })).status).toBe(403);
     for (let i = 0; i < 2; i++) expect((await command("v1/auth/touch", 5, { id: 5 })).status).toBe(200);
     expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
+  });
+
+  it("A01 reads and updates only the lowest profile id among seven historical records", async () => {
+    const reader = new LegacyIdentityReader();
+    try {
+      expect(await reader.getUserById(6)).toMatchObject({ userInfo: { original: 101 } });
+    } finally { await reader.onModuleDestroy(); }
+    const result = await command("v1/user/update", 6, { info: { updated: true } });
+    expect(result).toMatchObject({ status: 200, body: { data: {
+      userInfo: { info: { updated: true }, gold: 101, points: 101 }
+    } } });
+    expect(await read("SELECT id,info,gold,points FROM user_info WHERE user_id=6 ORDER BY id"))
+      .toEqual([101, 102, 103, 104, 105, 106, 107].map(id => ({
+        id, info: id === 101 ? { updated: true } : { original: id }, gold: id, points: id
+      })));
   });
 
   it("A02–A03 inserts profiles and memberships atomically and rolls back only failed batch rows", async () => {
@@ -109,6 +138,21 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(batch).toMatchObject({ status: 200, body: { data: { total: 4, success: 1, failed: 3,
       results: [ { index: 0, success: true }, { index: 1, success: false }, { index: 2, success: false }, { index: 3, success: false } ] } } });
     expect(await read("SELECT id FROM user WHERE username IN ('unique','collision','other')")).toHaveLength(1);
+  });
+
+  it("rolls back shared registration when the next auto id has an orphan grant, preserving the grant", async () => {
+    await conn.query("INSERT INTO user(id,username) VALUES(77770,'sequence_marker')");
+    await conn.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('77771','admin')");
+    await conn.commit();
+    const registration = new AccountRegistrationRepository();
+    try {
+      await expect(registration.register({ username: "new_account", password })).rejects.toMatchObject({
+        status: 409, body: { code: "REGISTRATION_ACCOUNT_CONFLICT" }
+      });
+      expect(await read("SELECT id FROM user WHERE id=77771")).toHaveLength(0);
+      expect(await read("SELECT id FROM user_info WHERE user_id=77771")).toHaveLength(0);
+      expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='77771'")).toEqual([{ item_name: "admin" }]);
+    } finally { await registration.onModuleDestroy(); }
   });
 
   it("A04–A06 revokes disabled, password-changed and deleted users while protecting self and root", async () => {
