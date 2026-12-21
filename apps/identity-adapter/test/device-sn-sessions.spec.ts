@@ -180,7 +180,10 @@ describe("device SN HTTP integration", () => {
         { provide: LegacyIdentityReader, useValue: { ...fixture.reader, deviceSnReadiness: async () => true } },
         { provide: IdentitySessionRepository, useValue: { ...fixture.sessions, deviceSnReadiness: async () => true } },
         { provide: AccountLifecycleService, useValue: { proxy } },
-        { provide: OidcService, useValue: {} },
+        { provide: OidcService, useValue: new OidcService(
+          {} as OidcAuthorizationCodeRepository, fixture.reader as unknown as LegacyIdentityReader,
+          fixture.sessions as unknown as IdentitySessionRepository, fixture.jwt, fixture.tokens
+        ) },
         { provide: APP_GUARD, useClass: DeviceSnAccessGuard }
       ]
     }).compile();
@@ -203,7 +206,9 @@ describe("device SN HTTP integration", () => {
 
   it("runs the global source guard before a credential proxy and on every access use", async () => {
     const bearer = `Bearer ${fixture.jwt.issue(user, "http", source).accessToken}`;
-    await request(app.getHttpServer()).get("/userinfo").set("Authorization", bearer).expect(200);
+    await request(app.getHttpServer()).get("/userinfo").set("Authorization", bearer).expect(200, {
+      sub: String(user.id), uid: user.id, preferred_username: user.username, roles: user.roles
+    });
     await request(app.getHttpServer()).post("/v1/email/verify").set("Authorization", bearer).send({ code: "123456" }).expect(403);
     await request(app.getHttpServer()).post("/V1/EMAIL/VERIFY/").set("Authorization", bearer).send({ code: "123456" }).expect(403);
     expect(proxy).not.toHaveBeenCalled();

@@ -161,7 +161,10 @@ export class JwtIssuerService {
   }
 
   verifyAccessToken(token: string): VerifiedAccessToken {
-    const [encodedHeader, encodedPayload, encodedSignature] = token.split(".");
+    const parts = token.split(".");
+    const shared = this.config.sharedWritePhase !== "off";
+    if (shared && parts.length !== 3) throw new Error("invalid token format");
+    const [encodedHeader, encodedPayload, encodedSignature] = parts;
     if (!encodedHeader || !encodedPayload || !encodedSignature) {
       throw new Error("invalid token format");
     }
@@ -181,6 +184,12 @@ export class JwtIssuerService {
     const payload = parseJwtPart(encodedPayload);
     const source = deviceSnClaims(payload);
     const now = seconds(new Date());
+    if (shared && (!Number.isSafeInteger(payload.exp) ||
+        (payload.iat !== undefined && (typeof payload.iat !== "number" || payload.iat > now + 10)) ||
+        (payload.nbf !== undefined && typeof payload.nbf !== "number") ||
+        (payload.uid !== undefined && payload.sub !== undefined && String(payload.uid) !== payload.sub))) {
+      throw new Error("invalid access token claims");
+    }
     if (source && (typeof payload.exp !== "number" || typeof payload.iat !== "number" || payload.exp - payload.iat > 10800)) {
       throw new Error("invalid device token lifetime");
     }

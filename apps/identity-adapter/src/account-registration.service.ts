@@ -107,6 +107,10 @@ export class AccountRegistrationService {
     try {
       const completed = await this.operations.findCompleted(operationKey);
       if (completed) {
+        if (this.config.sharedWritePhase !== "off") {
+          // A previously successful registration is not proof of current credentials.
+          throw new HttpException({ code: "ALREADY_APPLIED", message: "账号已创建，请登录" }, 409);
+        }
         const token = await this.tokenIssuance.issueRegisteredUser(completed, context);
         return {
           success: true,

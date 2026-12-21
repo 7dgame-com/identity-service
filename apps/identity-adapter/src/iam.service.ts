@@ -78,6 +78,11 @@ type IamAuthzResolveInput = z.infer<typeof iamAuthzResolveSchema>;
 @Injectable()
 export class IamService implements OnApplicationBootstrap {
   private readonly config = loadConfig();
+  // Shared writes no longer maintain the old IAM candidates. A leftover
+  // percentage rollout must never select them for a runtime authorization.
+  private readonly authzConfig = this.config.sharedWritePhase === "off"
+    ? this.config.iam
+    : { ...this.config.iam, authzReadMode: "legacy" as const, authzRolloutMode: "off" as const };
 
   constructor(
     private readonly repository: IamRepository,
@@ -107,7 +112,7 @@ export class IamService implements OnApplicationBootstrap {
         allowedScopes: rolePermissionMaterializationScopes
       },
       permissionModelImportEnabled: iam.permissionModelImportEnabled,
-      authzRead: iamAuthzReadiness(iam),
+      authzRead: iamAuthzReadiness(this.authzConfig),
       identityRepositoryConfigured: this.repository.isConfigured(),
       legacyReaderConfigured: this.legacyReader.isConfigured(),
       identityDatabase: await this.repository.health(),
@@ -138,7 +143,7 @@ export class IamService implements OnApplicationBootstrap {
     return {
       capability: "iam-authz-read",
       nonUserFacing: true,
-      ...iamAuthzReadiness(this.config.iam)
+      ...iamAuthzReadiness(this.authzConfig)
     };
   }
 
@@ -147,20 +152,29 @@ export class IamService implements OnApplicationBootstrap {
     return {
       capability: "iam-authz-read",
       nonUserFacing: true,
-      ...decideIamAuthorization(this.config.iam, input)
+      ...decideIamAuthorization(this.authzConfig, input)
     };
   }
 
   async authzResolve(rawInput: unknown) {
     const input = this.parseAuthzResolveInput(rawInput);
-    const selection = decideIamAuthzRead(this.config.iam, input.subject);
+    if (this.config.sharedWritePhase === "access") {
+      // The old request carries a caller decision and no exact route. Require
+      // the authenticated route + permission contract on the shared endpoint.
+      throw new NotFoundException({ code: "IAM_AUTHZ_SHARED_ROUTE_REQUIRED", message: "Use shared user authorization." });
+    }
+    if (this.config.sharedWritePhase === "accounts") {
+      if (!input.subject.legacyUserId) throw new UnauthorizedException();
+      await this.requireLegacyUser(input.subject.legacyUserId, true);
+    }
+    const selection = decideIamAuthzRead(this.authzConfig, input.subject);
 
     if (selection.sourceOfTruth === "legacy" && !selection.compareIdentity) {
       return {
         capability: "iam-authz-read",
         nonUserFacing: true,
         runtimeRouteDecision: true,
-        ...decideIamAuthorization(this.config.iam, input)
+        ...decideIamAuthorization(this.authzConfig, input)
       };
     }
 
@@ -179,7 +193,7 @@ export class IamService implements OnApplicationBootstrap {
         capability: "iam-authz-read",
         nonUserFacing: true,
         runtimeRouteDecision: true,
-        ...decideIamAuthorization(this.config.iam, {
+        ...decideIamAuthorization(this.authzConfig, {
           ...input,
           identityDecision: permissionNames.includes(input.permission) ? "allow" : "deny",
           identityPolicyVersion: candidate.policyChecksum
@@ -238,7 +252,7 @@ export class IamService implements OnApplicationBootstrap {
 
   async rolesView(legacyUserId: number) {
     this.assertViewEnabled("role");
-    const legacyUser = await this.requireLegacyUser(legacyUserId);
+    const legacyUser = await this.requireLegacyUser(legacyUserId, true);
     const shadow = await this.repository.listRoleAssignmentsShadow(legacyUserId);
 
     return {
@@ -258,7 +272,7 @@ export class IamService implements OnApplicationBootstrap {
 
   async permissionsView(legacyUserId: number) {
     this.assertViewEnabled("permission");
-    await this.requireLegacyUser(legacyUserId);
+    await this.requireLegacyUser(legacyUserId, true);
     const permissions = await this.legacyReader.listUserPermissions(legacyUserId);
 
     return {
@@ -460,7 +474,7 @@ export class IamService implements OnApplicationBootstrap {
 
   async organizationsView(legacyUserId: number) {
     this.assertViewEnabled("organization");
-    const legacyUser = await this.requireLegacyUser(legacyUserId);
+    const legacyUser = await this.requireLegacyUser(legacyUserId, true);
     const shadow = await this.repository.listOrganizationMembershipsShadow(legacyUserId);
 
     return {
@@ -481,11 +495,11 @@ export class IamService implements OnApplicationBootstrap {
   async pluginVerifyToken(token: string | null | undefined) {
     this.assertViewEnabled("plugin");
     const claims = this.verifyToken(token);
-    const user = await this.requireLegacyUser(claims.uid);
+    const user = await this.requireLegacyUser(claims.uid, true);
 
     return {
       valid: true,
-      user: pluginUserShape(user, claims),
+      user: pluginUserShape(user, claims, this.config.sharedWritePhase === "off"),
       source: {
         token: "identity-jwt",
         profile: "legacy"
@@ -780,7 +794,7 @@ export class IamService implements OnApplicationBootstrap {
     }
   }
 
-  private async requireLegacyUser(legacyUserId: number): Promise<LegacyUserReadModel> {
+  private async requireLegacyUser(legacyUserId: number, requireActive = false): Promise<LegacyUserReadModel> {
     if (!this.legacyReader.isConfigured() && !this.config.iam.fallbackEnabled) {
       throw new ServiceUnavailableException({
         code: "LEGACY_IAM_SOURCE_NOT_CONFIGURED",
@@ -796,6 +810,9 @@ export class IamService implements OnApplicationBootstrap {
       });
     }
 
+    if (requireActive && this.config.sharedWritePhase !== "off" && user.status !== 10) {
+      throw new UnauthorizedException({ code: "IAM_USER_INACTIVE", message: "User account is inactive." });
+    }
     return user;
   }
 
@@ -843,7 +860,7 @@ export class IamService implements OnApplicationBootstrap {
       capability: "iam-authz-read",
       nonUserFacing: true,
       runtimeRouteDecision: true,
-      ...decideIamAuthorization(this.config.iam, {
+      ...decideIamAuthorization(this.authzConfig, {
         ...input,
         identityErrorCode
       })
@@ -1296,7 +1313,7 @@ function derivedLegacySubject(identityUserId: string, legacyUserId: number) {
   ];
 }
 
-function pluginUserShape(user: LegacyUserReadModel, claims: VerifiedAccessToken) {
+function pluginUserShape(user: LegacyUserReadModel, claims: VerifiedAccessToken, allowTokenRoles: boolean) {
   return {
     id: user.id,
     uid: user.id,
@@ -1304,7 +1321,7 @@ function pluginUserShape(user: LegacyUserReadModel, claims: VerifiedAccessToken)
     username: user.username ?? claims.username,
     email: user.email,
     nickname: user.nickname,
-    roles: user.roles.length > 0 ? user.roles : claims.roles,
+    roles: allowTokenRoles && !user.roles.length ? claims.roles : user.roles,
     organizations: user.organizations,
     sessionId: claims.sessionId
   };

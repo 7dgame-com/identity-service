@@ -5,9 +5,12 @@ import { organizationWriteEvidenceHeaders } from "./iam-organization-write-evide
 import { IamOrganizationWriteService } from "./iam-organization-write.service.js";
 import { PluginUserWriteService } from "./plugin-user-write.service.js";
 
+import { SharedUserService } from "./shared-user.service.js";
+
 @Controller()
 export class PluginUserWriteController {
   constructor(
+    private readonly shared: SharedUserService,
     private readonly pluginUserWrite: PluginUserWriteService,
     private readonly iamRoleWrite: IamRoleWriteService,
     private readonly iamOrganizationWrite: IamOrganizationWriteService
@@ -92,6 +95,7 @@ export class PluginUserWriteController {
     response: PluginUserWriteExpressResponse,
     path: string
   ): Promise<unknown> {
+    if (this.shared.owns(path.slice(1))) return this.shared.direct(request, response, path.slice(1));
     const organizationUpstream = path === "/v1/plugin-user/update-user"
       ? await this.iamOrganizationWrite.proxyMembershipUpdate(request)
       : null;
@@ -112,6 +116,8 @@ export class PluginUserWriteController {
     request: PluginUserWriteExpressRequest,
     response: PluginUserWriteExpressResponse
   ): Promise<unknown> {
+    const action = "v1/plugin-user/change-role";
+    if (this.shared.owns(action)) return this.shared.direct(request, response, action);
     const upstream = await this.iamRoleWrite.proxyPluginUser(request);
     response.status(upstream.status);
     response.setHeader("X-Identity-Plugin-User-Write", upstream.mode);

@@ -104,6 +104,18 @@ describe("organization login events authorization and filters", () => {
 });
 
 describe("login event query validation", () => {
+  it("preserves minute precision and compact offsets in timestamp queries", () => {
+    expect(parseOrganizationLoginQuery({
+      start_at: "2026-09-25T08:00+0800",
+      end_at: "2026-09-25T01:00Z"
+    })).toMatchObject({
+      start_at: new Date("2026-09-25T00:00:00Z"),
+      end_at: new Date("2026-09-25T01:00:00Z"),
+      page: 1,
+      pageSize: 20
+    });
+  });
+
   it.each([
     { start_at: "2026-02-30T00:00:00Z" }, { end_at: "2020-01-01T00:00:00Z" },
     { start_at: "2026-09-25" }, { start_at: [baseQuery.start_at] }, { end_at: baseQuery.start_at },

@@ -37,6 +37,7 @@ export class PluginUserPrimaryReadService {
 
   /** Keep audit role labels consistent with the staged identity-native role reader, in batches. */
   async withAuditMemberRoles(members: LegacyAuditMember[]): Promise<LegacyAuditMember[]> {
+    if (this.config.sharedWritePhase !== "off") return members;
     const iam = this.config.iam;
     if (iam.roleWriteMode !== "identity-native" || !iam.roleWriteIdentityNativeExecutionEnabled) return members;
     const owned = members.filter((member) => !member.roles.includes("root")
@@ -64,6 +65,9 @@ export class PluginUserPrimaryReadService {
   }
 
   async getUserById(id: number, claims: VerifiedAccessToken): Promise<PluginUserReadResult<LegacyUserReadModel | null>> {
+    if (this.config.sharedWritePhase !== "off") {
+      return { data: await this.legacyReader.getUserById(id), source: "legacy" };
+    }
     const decision = this.readDecision(claims);
 
     if (decision === "legacy") {
@@ -93,6 +97,9 @@ export class PluginUserPrimaryReadService {
     input: LegacyManagedUserListInput,
     claims: VerifiedAccessToken
   ): Promise<PluginUserReadResult<LegacyManagedUserListResult>> {
+    if (this.config.sharedWritePhase !== "off") {
+      return { data: await this.legacyReader.listManagedUsers(input), source: "legacy" };
+    }
     const decision = this.readDecision(claims);
 
     if (decision === "legacy") {

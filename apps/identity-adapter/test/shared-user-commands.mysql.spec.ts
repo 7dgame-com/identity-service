@@ -1,0 +1,177 @@
+import mysql, { type Pool, type PoolConnection, type RowDataPacket } from "mysql2/promise";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { executeSharedCommand, authorizeSharedPermission } from "../src/shared-user-commands.js";
+import { verifyLegacyPassword } from "../src/legacy-password.js";
+
+// Create a new database only. A pre-existing database is never reused or dropped.
+// The dedicated switch keeps this suite separate from existing CI MySQL schemas.
+describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared identity commands on MySQL", () => {
+  let pool: Pool;
+  let conn: PoolConnection;
+  let created = false;
+  const password = "A-yellow?b7%1";
+  const plugin = "v1/plugin-user/";
+  const command = (action: string, actorId: number, body: Record<string, unknown>, params: Record<string, string> = {}, device = false) =>
+    executeSharedCommand(conn, { action, actorId, body, params, device });
+
+  async function read(sql: string, params: number[] = []) {
+    return (await conn.query<RowDataPacket[]>(sql, params))[0];
+  }
+
+  beforeAll(async () => {
+    const port = Number(process.env.IDENTITY_DB_PORT ?? 3306);
+    if (process.env.NODE_ENV === "production" || !process.env.IDENTITY_DB_PASSWORD || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("Disposable MySQL on loopback required");
+    }
+    pool = mysql.createPool({
+      host: "127.0.0.1", port, user: process.env.IDENTITY_DB_USER ?? "root", password: process.env.IDENTITY_DB_PASSWORD
+    });
+    const setup = await pool.getConnection();
+    try {
+      await setup.query("CREATE DATABASE shared_commands_test CHARACTER SET utf8mb4");
+      created = true;
+      await setup.query("USE shared_commands_test");
+      const ddl = [
+        `CREATE TABLE user (id INT PRIMARY KEY AUTO_INCREMENT,username VARCHAR(100) UNIQUE,nickname VARCHAR(255),
+          status INT DEFAULT 10, email VARCHAR(255) UNIQUE,email_verified_at INT,password_hash VARCHAR(255),auth_key VARCHAR(32),
+          created_at INT DEFAULT 1, updated_at INT DEFAULT 1)`,
+        `CREATE TABLE user_info (id INT PRIMARY KEY AUTO_INCREMENT,user_id INT,info JSON,avatar_id INT,
+          gold INT DEFAULT 0,points INT DEFAULT 0,FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)`,
+        "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80))",
+        "CREATE TABLE auth_item(name VARCHAR(100) PRIMARY KEY,type INT,rule_name VARCHAR(100))",
+        "CREATE TABLE auth_rule(name VARCHAR(100) PRIMARY KEY,data BLOB)",
+        "CREATE TABLE auth_item_child(parent VARCHAR(100),child VARCHAR(100),PRIMARY KEY(parent,child))",
+        "CREATE TABLE auth_assignment(item_name VARCHAR(100),user_id VARCHAR(64),created_at INT, PRIMARY KEY (item_name,user_id))",
+        "CREATE TABLE organization(id INT PRIMARY KEY AUTO_INCREMENT, title VARCHAR(255), name VARCHAR(64) UNIQUE, created_at INT,updated_at INT)",
+        `CREATE TABLE user_organization(user_id INT,organization_id INT,PRIMARY KEY(user_id,organization_id),
+          FOREIGN KEY(user_id) REFERENCES user(id) ON DELETE CASCADE,FOREIGN KEY(organization_id) REFERENCES organization(id))`,
+        "CREATE TABLE work(id INT PRIMARY KEY,author_id INT,FOREIGN KEY(author_id) REFERENCES user(id) ON DELETE CASCADE)"
+      ];
+      for (const sql of ddl) await setup.query(sql);
+      await setup.query(`INSERT INTO user(id,username) VALUES (1,'owner'),(2,'admin'),(3,'manager'),(4,'learner'),(5,'external'),(6,'daisy')`);
+      await setup.query("INSERT INTO user_info(user_id,gold,points) VALUES (4,11,9)");
+      await setup.query("INSERT INTO file(id,url) VALUES (8,'avatar')");
+      await setup.query("INSERT INTO work VALUES (1,4),(2,5)");
+      await setup.query("INSERT INTO organization(id,title,name) VALUES(1,'A','alpha'),(2,'B','beta')");
+      await setup.query("INSERT INTO user_organization VALUES (3,1),(4,1),(5,2),(6,1)");
+      await setup.query("INSERT INTO auth_item(name,type) VALUES ('user',1),('admin',1),('manager',1),('root',1),('extra',2),('/*',2)");
+      await setup.query(`INSERT INTO auth_assignment(user_id,item_name) VALUES ('1','root'),('2','admin'),('3','manager'),
+        ('4','user'),('4','extra'),('5','user'),('6','user')`);
+      await setup.query("INSERT INTO auth_item_child VALUES ('admin','/*'),('root','admin')");
+      for (const name of ["user-management.create-user","user-management.update-user","user-management.delete-user",
+        "user-management.change-role","organization.create","organization.update","organization.bind-user"]) {
+        await setup.query("INSERT INTO auth_item(name,type) VALUES (?,2)", [name]);
+        await setup.query("INSERT INTO auth_item_child VALUES ('admin',?)", [name]);
+      }
+    } finally { setup.release(); }
+  });
+
+  beforeEach(async () => {
+    conn = await pool.getConnection();
+    await conn.query("USE shared_commands_test");
+    await conn.beginTransaction();
+  });
+  afterEach(async () => {
+    if (conn) {
+      await conn.rollback();
+      conn.release();
+    }
+  });
+  afterAll(async () => {
+    try { if (created) await pool.query("DROP DATABASE shared_commands_test"); }
+    finally { await pool?.end(); }
+  });
+
+  it("A01 updates only the caller, preserves balances and creates no duplicate profile", async () => {
+    expect((await command("v1/user/update", 4, { avatar_id: 80 })).status).toBe(400);
+    const response = await command("v1/user/update", 4, { nickname: "New", info: { x: 2 }, avatar_id: 8 }, { id: "5" });
+    expect(response).toMatchObject({ status: 200, body: { data: { id: 4, userInfo: { gold: 11, points: 9, info: { x: 2 }, avatar: { id: 8 } } } } });
+    expect((await command("v1/user/update", 4, { info: null })).status).toBe(200);
+    expect(await read("SELECT gold,points,info,avatar_id FROM user_info WHERE user_id=4")).toEqual([{ gold: 11, points: 9, info: null, avatar_id: 8 }]);
+    expect(await read("SELECT nickname FROM user WHERE id=5")).toEqual([{ nickname: null }]);
+    expect((await command("v1/auth/touch", 5, { id: 6 })).status).toBe(403);
+    for (let i = 0; i < 2; i++) expect((await command("v1/auth/touch", 5, { id: 5 })).status).toBe(200);
+    expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
+  });
+
+  it("A02–A03 inserts profiles and memberships atomically and rolls back only failed batch rows", async () => {
+    const create = { username: "created", password, organization_ids: [1, 2], email: "u@example.invalid" };
+    const response = await command(plugin + "create-user", 1, create);
+    expect(response).toMatchObject({ status: 200, body: { data: { roles: ["user"], organizations: [{ id: 1 }, { id: 2 }] } } });
+    expect(JSON.stringify(response)).not.toMatch(/password_hash|auth_key/);
+    expect((await command(plugin + "create-user", 1, create)).status).toBe(409);
+    const batch = await command(plugin + "batch-create-users", 2, { users: [
+      { ...create, username: "unique", email: null, role: "manager" },
+      { ...create, username: "collision", role: "user" },
+      { ...create, role: "user" },
+      { ...create, username: "other", role: "root" }
+    ] });
+    expect(batch).toMatchObject({ status: 200, body: { data: { total: 4, success: 1, failed: 3,
+      results: [ { index: 0, success: true }, { index: 1, success: false }, { index: 2, success: false }, { index: 3, success: false } ] } } });
+    expect(await read("SELECT id FROM user WHERE username IN ('unique','collision','other')")).toHaveLength(1);
+  });
+
+  it("A04–A06 revokes disabled, password-changed and deleted users while protecting self and root", async () => {
+    expect((await command(plugin + "update-user", 1, { id: 4, status: 0 })).revokeUserIds).toEqual([4]);
+    expect((await command("v1/user/update", 4, { nickname: "blocked" })).status).toBe(401);
+    expect((await command(plugin + "update-user", 1, { id: 4, status: 10, password })).revokeUserIds).toEqual([4]);
+    expect((await command(plugin + "delete-user", 2, { id: 1 })).status).toBe(403);
+    expect((await command(plugin + "delete-user", 2, { id: 2 })).status).toBe(403);
+    expect((await command(plugin + "delete-user", 2, { id: 4 })).revokeUserIds).toEqual([4]);
+    expect(await read("SELECT * FROM work")).toEqual([{ id: 2, author_id: 5 }]);
+    expect(await read("SELECT user_id FROM auth_assignment WHERE user_id='4'")).toHaveLength(0);
+  });
+
+  it("A09–A10 rechecks campus scope, handles per-row failures and forbids device credentials", async () => {
+    const action = "v1/plugin-campus/password";
+    const input = { user_ids: [4, 6], organization_id: 1, password: "daisy?Red99!" };
+    expect((await command(action, 3, input, {}, true)).status).toBe(403);
+    expect((await command(action, 3, { ...input, user_ids: [4, 5] })).status).toBe(403);
+    expect((await command(action, 3, { ...input, organization_id: 2 })).status).toBe(403);
+    expect((await command("v1/person/create", 1, { username: "unused", password })).status).toBe(403);
+    const response = await command(action, 3, input);
+    expect(response).toMatchObject({ status: 200, revokeUserIds: [4], body: { data: { success_count: 1, failed_count: 1 } } });
+    const [user] = await read("SELECT password_hash FROM user WHERE id=4");
+    expect(await verifyLegacyPassword(input.password, user.password_hash)).toBe(true);
+    expect((await read("SELECT password_hash FROM user WHERE id=6"))[0].password_hash).toBeNull();
+  });
+
+  it("R01–R03 honors route and business grants and current role membership, never token-supplied privileges", async () => {
+    const route = plugin + "change-role";
+    const can = (id: number) => authorizeSharedPermission(conn, id, route, "user-management.change-role");
+    expect(await can(4)).toBe(false);
+    expect((await command(route, 4, { roles: ["root"], id: 5, role: "manager" })).status).toBe(403);
+    expect((await command(route, 1, { id: 4, role: "admin", expected_roles: ["user"] })).status).toBe(200);
+    expect(await can(4)).toBe(true);
+    expect((await command(route, 1, { id: 4, role: "manager", expected_roles: ["user"] })).status).toBe(409);
+    expect((await command(route, 1, { id: 4, role: "root" })).status).toBe(400);
+    for (const scope of [{ organization_ids: [1] }, { organizationIds: [1] }, { scopeType: "school" }, { campusId: 2 }]) {
+      expect((await command(route, 1, { id: 4, role: "manager", ...scope })).status).toBe(400);
+    }
+    expect((await command("v1/person/auth", 1, { id: 4, auth: "user", expected_roles: ["user"] })).status).toBe(409);
+    expect((await command("v1/person/auth", 1, { id: 4, auth: "user" })).status).toBe(200);
+    expect(await can(4)).toBe(false);
+    expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='4' ORDER BY item_name")).toEqual([{ item_name: "extra" }, { item_name: "user" }]);
+    expect((await command("v1/person/update", 2, { nickname: "Editor" }, { id: "4" })).status).toBe(200);
+    expect((await command("v1/person/delete", 2, {}, { id: "1" })).status).toBe(400);
+    expect((await command("v1/person/delete", 1, {}, { id: "4" })).status).toBe(200);
+  });
+
+  it("R04–R05 and F02 keep mixed updates atomic and refuse stale membership edits", async () => {
+    expect((await command("v1/organization/create", 1, { title: "A", name: "alpha" })).status).toBe(422);
+    expect((await command("v1/organization/create", 1, { title: "Other", name: "other" })).status).toBe(200);
+    expect((await command("v1/organization/update", 1, { title: "Renamed" }, { id: "1" })).status).toBe(200);
+    for (const op of ["bind-user", "unbind-user"]) {
+      expect((await command("v1/organization/" + op, 1, { organization_id: 2, user_id: 4 })).status).toBe(200);
+    }
+    const update = (extra: Record<string, unknown>) => command(plugin + "update-user", 1, { nickname: "New", id: 4, ...extra });
+    expect((await update({ organization_ids: [99] })).status).toBe(422);
+    expect((await read("SELECT nickname FROM user WHERE id=4"))[0].nickname).toBeNull();
+    expect((await update({})).status).toBe(200);
+    expect((await update({ expected_organization_ids: [1], organization_ids: [2, 2] })).status).toBe(200);
+    expect((await update({ nickname: "Stale", expected_organization_ids: [1], organization_ids: [] })).status).toBe(409);
+    expect((await read("SELECT nickname FROM user WHERE id=4"))[0].nickname).toBe("New");
+    expect((await update({ expected_organization_ids: [2], organization_ids: [] })).status).toBe(200);
+    expect(await read("SELECT * FROM user_organization WHERE user_id=4")).toHaveLength(0);
+  });
+});

@@ -2,11 +2,13 @@ import { Body, Controller, Get, Headers, HttpException, HttpStatus, Post, Put, Q
 import { loadConfig } from "./config.js";
 import { ProfileWriteService } from "./profile-write.service.js";
 
+import { SharedUserService } from "./shared-user.service.js";
+
 @Controller()
 export class ProfileWriteController {
   private readonly config = loadConfig();
 
-  constructor(private readonly profileWrite: ProfileWriteService) {}
+  constructor(private readonly profileWrite: ProfileWriteService, private readonly shared: SharedUserService) {}
 
   @Get("internal/profile-write/readiness")
   readiness(@Headers("x-identity-internal-token") token: string | undefined) {
@@ -76,6 +78,7 @@ export class ProfileWriteController {
     response: ProfileWriteExpressResponse,
     path: string
   ): Promise<unknown> {
+    if (this.shared.owns(path.slice(1))) return this.shared.direct(request, response, path.slice(1));
     const upstream = await this.profileWrite.proxy(request, path);
     response.status(upstream.status);
     response.setHeader("X-Identity-Profile-Write", upstream.mode);

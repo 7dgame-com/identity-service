@@ -119,6 +119,15 @@ jobs:
           DEVICE_SN_MYSQL_TEST_PASSWORD: identity_test_root_password
         run: npm test -- apps/identity-adapter/test/device-sn-sessions.mysql.spec.ts
 
+      - name: Verify shared account, membership and revocation transactions
+        env:
+          NODE_ENV: test
+          IDENTITY_SHARED_COMMANDS_MYSQL: "1"
+          IDENTITY_DB_PORT: "3306"
+          IDENTITY_DB_USER: root
+          IDENTITY_DB_PASSWORD: identity_test_root_password
+        run: npm test -- apps/identity-adapter/test/shared-*.mysql.spec.ts
+
   build:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest

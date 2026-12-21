@@ -87,7 +87,7 @@ export class OidcController {
   }
 
   @Get("userinfo")
-  userinfo(@Headers("authorization") authorization?: string) {
+  async userinfo(@Headers("authorization") authorization?: string) {
     const token = bearerToken(authorization);
     if (!token) {
       throw new HttpException(
@@ -101,12 +101,7 @@ export class OidcController {
 
     try {
       const claims = this.jwtIssuer.verifyAccessToken(token);
-      return {
-        sub: String(claims.uid),
-        uid: claims.uid,
-        preferred_username: claims.username,
-        roles: claims.roles
-      };
+      return await this.oidc.userinfo(claims);
     } catch {
       throw new HttpException(
         {

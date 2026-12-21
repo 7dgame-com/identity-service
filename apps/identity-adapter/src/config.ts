@@ -38,6 +38,9 @@ export const configSchema = z.object({
   nodeEnv: z.string().default("development"),
   port: numberFromEnv.default(8086),
   readonlyMode: boolFromEnv.default(true),
+  sharedWritePhase: z.enum(["off", "accounts", "access"]).default("off"),
+  sharedStandardRegister: boolFromEnv.default(false),
+  sharedWechatRegister: boolFromEnv.default(false),
   corsOrigins: z.string().default("http://localhost:3000,http://localhost:3001,http://localhost:3002,http://localhost:3004,http://localhost:3005,http://localhost:3008"),
   jwksPublicKeysJson: z.string().default('{"keys":[]}'),
   legacyDb: z.object({
@@ -298,6 +301,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): IdentityConfig
     nodeEnv: env.NODE_ENV,
     port: env.PORT,
     readonlyMode: env.IDENTITY_READONLY_MODE,
+    sharedWritePhase: env.IDENTITY_SHARED_WRITE_PHASE,
+    sharedStandardRegister: env.IDENTITY_SHARED_STANDARD_REGISTER_ENABLED,
+    sharedWechatRegister: env.IDENTITY_SHARED_WECHAT_REGISTER_ENABLED,
     corsOrigins: env.IDENTITY_CORS_ORIGINS,
     jwksPublicKeysJson: env.JWKS_PUBLIC_KEYS_JSON,
     legacyDb: {

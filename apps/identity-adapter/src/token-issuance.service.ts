@@ -183,7 +183,7 @@ export class TokenIssuanceService {
 
   private async requireLegacyUser(id: number): Promise<LegacyUserReadModel> {
     const user = await this.legacyReader.getUserById(id);
-    if (!user) {
+    if (!user || (this.config.sharedWritePhase !== "off" && user.status !== 10)) {
       throw new UnauthorizedException({
         code: "LEGACY_USER_NOT_FOUND",
         message: "Legacy user was not found."

@@ -115,6 +115,9 @@ export class RedisClient {
     const url = new URL(this.redisUrl);
     const socket = new Socket();
     this.socket = socket;
+    socket.setTimeout(3000, () => socket.destroy(new Error("Redis operation timed out")));
+    // An idle connection may close between command responses.
+    socket.on("error", () => socket.destroy());
     socket.on("data", (chunk) => {
       this.buffer = Buffer.concat([this.buffer, chunk]);
     });
@@ -128,7 +131,8 @@ export class RedisClient {
     });
 
     if (url.password) {
-      await this.command("AUTH", decodeURIComponent(url.password));
+      const username = url.username ? [decodeURIComponent(url.username)] : [];
+      await this.command("AUTH", ...username, decodeURIComponent(url.password));
     }
     const db = Number(url.pathname.replace("/", "") || 0);
     if (Number.isInteger(db) && db > 0) {
@@ -215,7 +219,7 @@ export class RedisClient {
 
       await new Promise<void>((resolve, reject) => {
         const socket = this.socket;
-        if (!socket) {
+        if (!socket || socket.destroyed) {
           reject(new Error("redis socket is closed"));
           return;
         }
@@ -227,12 +231,15 @@ export class RedisClient {
           cleanup();
           reject(error);
         };
+        const onClose = () => onError(new Error("Redis connection closed"));
         const cleanup = () => {
           socket.off("data", onData);
           socket.off("error", onError);
+          socket.off("close", onClose);
         };
         socket.once("data", onData);
         socket.once("error", onError);
+        socket.once("close", onClose);
       });
     }
   }

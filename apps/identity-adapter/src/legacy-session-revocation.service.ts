@@ -26,6 +26,7 @@ export class LegacySessionRevocationService {
     try {
       const response = await fetch(url!, {
         method: "POST",
+        redirect: "error",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
@@ -41,7 +42,7 @@ export class LegacySessionRevocationService {
       const body = await parseJsonResponse(response);
       if (!response.ok) {
         const message = `Legacy session revoke returned HTTP ${response.status}`;
-        this.logger.warn(`${message} for user ${legacyUserId}: ${JSON.stringify(body)}`);
+        this.logger.warn(`${message} for user ${legacyUserId}`);
         return { attempted: true, ok: false, error: message };
       }
 

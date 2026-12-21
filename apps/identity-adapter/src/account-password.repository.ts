@@ -101,11 +101,12 @@ export class AccountPasswordRepository implements OnModuleDestroy {
   async changePassword(user: PasswordUserCredential, newPassword: string): Promise<LegacyUserReadModel> {
     const pool = this.requirePool();
     const passwordHash = await hashLegacyPassword(newPassword);
+    const shared = this.config.sharedWritePhase !== "off";
     const [result] = await pool.execute<ResultSetHeader>(
       `UPDATE user
           SET password_hash = ?, updated_at = ?
-        WHERE id = ?`,
-      [passwordHash, Math.floor(Date.now() / 1000), user.id]
+        WHERE id = ?${shared ? " AND status = 10 AND BINARY password_hash <=> BINARY ? AND email <=> ? AND email_verified_at <=> ?" : ""}`,
+      [passwordHash, Math.floor(Date.now() / 1000), user.id, ...(shared ? [user.passwordHash, user.email, user.emailVerifiedAt] : [])]
     );
     if (result.affectedRows !== 1) {
       throw new NativePasswordError(500, {

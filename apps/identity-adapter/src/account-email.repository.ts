@@ -69,14 +69,14 @@ export class AccountEmailRepository implements OnModuleDestroy {
     return Boolean(rows[0]);
   }
 
-  async bindVerifiedEmail(legacyUserId: number, email: string, verifiedAt: number): Promise<EmailUserProfile> {
+  async bindVerifiedEmail(legacyUserId: number, email: string, verifiedAt: number, previous?: EmailUserProfile): Promise<EmailUserProfile> {
     const pool = this.requirePool();
     try {
       const [result] = await pool.execute<ResultSetHeader>(
         `UPDATE user
             SET email = ?, email_verified_at = ?, updated_at = ?
-          WHERE id = ?`,
-        [normalizeEmail(email), verifiedAt, verifiedAt, legacyUserId]
+          WHERE id = ?${this.config.sharedWritePhase !== "off" ? " AND status = 10 AND email <=> ? AND email_verified_at <=> ?" : ""}`,
+        [normalizeEmail(email), verifiedAt, verifiedAt, legacyUserId, ...(previous ? [previous.email, previous.emailVerifiedAt] : [])]
       );
       if (result.affectedRows !== 1) {
         throw new NativeEmailError(500, "BIND_FAILED", "邮箱绑定失败，请稍后重试");
@@ -96,13 +96,13 @@ export class AccountEmailRepository implements OnModuleDestroy {
     return user;
   }
 
-  async unbindEmail(legacyUserId: number, updatedAt: number): Promise<EmailUserProfile> {
+  async unbindEmail(legacyUserId: number, updatedAt: number, previous?: EmailUserProfile): Promise<EmailUserProfile> {
     const pool = this.requirePool();
     const [result] = await pool.execute<ResultSetHeader>(
       `UPDATE user
           SET email = NULL, email_verified_at = NULL, updated_at = ?
-        WHERE id = ?`,
-      [updatedAt, legacyUserId]
+        WHERE id = ?${this.config.sharedWritePhase !== "off" ? " AND status = 10 AND email <=> ? AND email_verified_at <=> ?" : ""}`,
+      [updatedAt, legacyUserId, ...(previous ? [previous.email, previous.emailVerifiedAt] : [])]
     );
     if (result.affectedRows !== 1) {
       throw new NativeEmailError(500, "UNBIND_FAILED", "邮箱解绑失败，请稍后重试");

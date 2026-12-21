@@ -94,41 +94,32 @@ export class AccountLifecycleOperationRepository implements OnModuleDestroy {
       return;
     }
 
-    const [rows] = await pool.execute<RowDataPacket[]>(
-      `SELECT status
-         FROM account_lifecycle_operations
-        WHERE operation_key = ?
-        LIMIT 1`,
-      [input.operationKey]
+    // Only the caller that changed failed -> pending owns this retry.
+    const [retry] = await pool.execute<ResultSetHeader>(
+      `UPDATE account_lifecycle_operations
+          SET status = 'pending',
+              requested_at = ?,
+              completed_at = NULL,
+              failed_at = NULL,
+              error_code = NULL,
+              username = ?,
+              email = ?,
+              metadata = ?
+        WHERE operation_key = ? AND status = 'failed'`,
+      [now, input.username, input.email, stringifyJson(input.metadata), input.operationKey]
     );
-    const status = rows[0]?.status;
-    if (status === "failed") {
-      await pool.execute(
-        `UPDATE account_lifecycle_operations
-            SET status = 'pending',
-                requested_at = ?,
-                completed_at = NULL,
-                failed_at = NULL,
-                error_code = NULL,
-                username = ?,
-                email = ?,
-                metadata = ?
-          WHERE operation_key = ? AND status = 'failed'`,
-        [now, input.username, input.email, stringifyJson(input.metadata), input.operationKey]
-      );
-      return;
+    if (retry.affectedRows !== 1) {
+      throw new AccountLifecycleOperationInProgressError(input.operationKey);
     }
-
-    throw new AccountLifecycleOperationInProgressError(input.operationKey);
   }
 
-  async complete(input: AccountLifecycleOperationCompletion): Promise<void> {
+  async complete(input: AccountLifecycleOperationCompletion, pendingRevoke = false): Promise<void> {
     const pool = this.requirePool();
     await this.ensureSchema();
 
     await pool.execute(
       `UPDATE account_lifecycle_operations
-          SET status = 'completed',
+          SET status = ?,
               legacy_user_id = ?,
               username = ?,
               email = ?,
@@ -138,12 +129,14 @@ export class AccountLifecycleOperationRepository implements OnModuleDestroy {
               metadata = ?
         WHERE operation_key = ?`,
       [
+        pendingRevoke ? "revoke_pending" : "completed",
         input.user.id,
         input.user.username ?? input.username,
         input.user.email ?? input.email,
-        new Date(),
+        pendingRevoke ? null : new Date(),
         stringifyJson({
           ...(input.metadata ?? {}),
+          ...(pendingRevoke ? { pendingRevocations: [input.user.id] } : {}),
           roles: input.user.roles
         }),
         input.operationKey
@@ -166,7 +159,62 @@ export class AccountLifecycleOperationRepository implements OnModuleDestroy {
     );
   }
 
+  // Use the existing UNIQUE operation_key. Never bootstrap or alter schemas in
+  // a shared write request. A lost connection after dispatch must not unlock it.
+  async reserveShared(key: string, action: string, fingerprint: string): Promise<string> {
+    const pool = this.requirePool();
+    try {
+      await pool.execute(
+        `INSERT INTO account_lifecycle_operations
+           (operation_key, operation_type, status, requested_at, metadata)
+         VALUES (?, ?, 'pending', UTC_TIMESTAMP(3), JSON_OBJECT('fingerprint', ?))`,
+        [key, action, fingerprint]
+      );
+      return "reserved";
+    } catch (err) {
+      if ((err as { code?: string }).code !== "ER_DUP_ENTRY") throw err;
+    }
+    const [rows] = await pool.execute<RowDataPacket[]>(
+      `SELECT status, JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.fingerprint')) AS fingerprint
+         FROM account_lifecycle_operations WHERE operation_key = ?`, [key]
+    );
+    return rows[0]?.fingerprint === fingerprint ? String(rows[0].status) : "conflict";
+  }
+
+  // Persist the recovery scope before the business commit. Pending still means
+  // the outcome is unknown and must be reconciled, never automatically retried.
+  async stageRevocations(key: string, ids: number[]): Promise<void> {
+    const [result] = await this.requirePool().execute<ResultSetHeader>(
+      `UPDATE account_lifecycle_operations
+          SET metadata = JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.pendingRevocations', CAST(? AS JSON))
+        WHERE operation_key = ? AND status = 'pending'`,
+      [JSON.stringify(ids), key]
+    );
+    if (result.affectedRows !== 1) throw new Error("Shared operation not reserved");
+  }
+
+  async finishShared(key: string, status: "completed" | "rejected" | "revoke_pending", ids: number[] = []): Promise<void> {
+    const [result] = await this.requirePool().execute<ResultSetHeader>(
+      `UPDATE account_lifecycle_operations
+       SET status = ?, completed_at = IF(? = 'completed', UTC_TIMESTAMP(3), NULL),
+           metadata = JSON_SET(metadata, '$.pendingRevocations', CAST(? AS JSON))
+       WHERE operation_key = ? AND status IN ('pending', 'revoke_pending')`,
+      [status, status, JSON.stringify(ids), key]
+    );
+    if (result.affectedRows !== 1) throw new Error("Shared operation state changed");
+  }
+
+  async pendingRevocations(key: string): Promise<number[] | null> {
+    const [rows] = await this.requirePool().execute<RowDataPacket[]>(
+      `SELECT metadata FROM account_lifecycle_operations WHERE operation_key = ? AND status='revoke_pending'`, [key]
+    );
+    const ids = parseJsonMaybe(rows[0]?.metadata)?.pendingRevocations;
+    return Array.isArray(ids) && ids.length && ids.every(id => Number.isSafeInteger(id) && id > 0) ? ids : null;
+  }
+
   private async ensureSchema(): Promise<void> {
+    // Shared deployments are provisioned separately and have DML-only grants.
+    if (this.config.sharedWritePhase !== "off") return;
     if (!this.schemaReady) {
       this.schemaReady = this.createSchema();
     }

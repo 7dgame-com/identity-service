@@ -7,6 +7,7 @@ import {
 } from "./account-lifecycle-operation.repository.js";
 import { AccountPasswordRepository, NativePasswordError } from "./account-password.repository.js";
 import { loadConfig } from "./config.js";
+import { finishRevocation } from "./shared-session-revocation.js";
 import { IdentitySessionRepository } from "./identity-session.repository.js";
 import { JwtIssuerService } from "./jwt-issuer.service.js";
 import { LegacySessionRevocationService } from "./legacy-session-revocation.service.js";
@@ -66,15 +67,29 @@ export class AccountPasswordService {
       }
     };
 
+    const shared = this.config.sharedWritePhase !== "off";
+    if (shared && (!this.legacySessions.isConfigured() || !this.sessions.isConfigured())) {
+      throw new ServiceUnavailableException({ code: "SESSION_REVOCATION_REQUIRED", message: "会话撤销服务不可用" });
+    }
+    let committed = false;
     try {
+      if (shared) {
+        const pending = await this.operations.pendingRevocations(operationKey);
+        if (pending) {
+          committed = true;
+          await finishRevocation(this.operations, this.sessions, this.legacySessions, operationKey, pending, "password.change");
+          return successResponse();
+        }
+      }
       const completed = await this.operations.findCompleted(operationKey);
       if (completed) {
+        if (shared) throw new HttpException({ code: "ALREADY_APPLIED", message: "操作已完成，请重新登录" }, 409);
         return successResponse();
       }
 
       await this.operations.begin(operation);
       const user = await this.passwords.getCredentialById(claims.uid);
-      if (!user) {
+      if (!user || (shared && user.status !== 10)) {
         throw unauthorized("用户未登录");
       }
       if (user.emailVerifiedAt === null) {
@@ -102,17 +117,23 @@ export class AccountPasswordService {
         });
       }
 
+      if (shared) await this.operations.stageRevocations(operationKey, [user.id]);
       const changedUser = await this.passwords.changePassword(user, parsed.new_password);
-      await this.operations.complete({
-        ...operation,
-        email: user.email,
-        user: changedUser
-      });
-      await this.sessions.revokeUserSessions(user.id);
-      await this.legacySessions.revokeUserSessions(user.id, "password.change");
+      committed = shared;
+      const completion = { ...operation, email: user.email, user: changedUser };
+      if (shared) {
+        // The pending entry already contains the revocation scope.
+        await this.operations.complete(completion, true).catch(() => undefined);
+        await finishRevocation(this.operations, this.sessions, this.legacySessions, operationKey, [user.id], "password.change");
+      } else {
+        await this.operations.complete(completion);
+        await this.sessions.revokeUserSessions(user.id);
+        await this.legacySessions.revokeUserSessions(user.id, "password.change");
+      }
 
       return successResponse();
     } catch (error) {
+      if (committed) throw error;
       if (error instanceof AccountLifecycleOperationInProgressError) {
         throw new HttpException(
           {

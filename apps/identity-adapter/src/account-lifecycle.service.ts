@@ -62,6 +62,18 @@ export class AccountLifecycleService {
     this.assertScopeEnabled(scope);
 
     const { accountLifecycle } = this.config;
+    const shared = this.config.sharedWritePhase !== "off" && !LEGACY_REGISTER_PROXY_ONLY_PATHS.has(path);
+    if (shared) {
+      // Public invitation and registration were not implied by enabling the internal writer.
+      if (scope === "invitation" ||
+          (path === "/v1/auth/register" && !this.config.sharedStandardRegister) ||
+          (path === "/v1/wechat/register" && !this.config.sharedWechatRegister)) {
+        throw new NotFoundException({ code: "ACCOUNT_ENTRY_DISABLED", message: "Account entry is disabled." });
+      }
+      if (accountLifecycle.mode !== "native" || this.config.legacyWriteDb.name !== this.config.legacyDb.name) {
+        throw new ServiceUnavailableException({ code: "NATIVE_ACCOUNT_REQUIRED", message: "Native account service is required." });
+      }
+    }
     if (accountLifecycle.mode === "legacy-proxy") {
       const proxyBaseUrl = this.proxyBaseUrlForPath(path);
       if (proxyBaseUrl) {
@@ -118,6 +130,9 @@ export class AccountLifecycleService {
             throw error;
           }
         }
+      }
+      if (shared) {
+        throw new ServiceUnavailableException({ code: "NATIVE_ACCOUNT_REQUIRED", message: "Native account handler is unavailable." });
       }
       if (accountLifecycle.legacyApiBaseUrl) {
         return this.forwardToLegacy(request, path);

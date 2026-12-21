@@ -69,6 +69,7 @@ export class PluginUserTemporaryAuthorizationService {
     const allowedRoutes = this.allowedRoutes();
     return {
       enabled: settings.enabled,
+      grantEnabled: settings.enabled && this.config.sharedWritePhase === "off",
       repositoryConfigured: this.repository.isConfigured(),
       internalTokenConfigured: Boolean(settings.internalToken),
       grantTokenSigningConfigured: Boolean(this.signingSecret()),
@@ -112,6 +113,13 @@ export class PluginUserTemporaryAuthorizationService {
   }
 
   async grant(body: unknown): Promise<PluginUserTemporaryAuthorizationGrantResult> {
+    if (this.config.sharedWritePhase !== "off") {
+      throw new NotFoundException({
+        code: "PLUGIN_USER_TEMP_AUTH_DISABLED",
+        message: "Shared user management does not permit temporary grants."
+      });
+    }
+
     if (!this.repository.isConfigured()) {
       throw new ServiceUnavailableException({
         code: "PLUGIN_USER_TEMP_AUTH_REPOSITORY_NOT_CONFIGURED",

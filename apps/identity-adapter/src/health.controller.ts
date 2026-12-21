@@ -80,7 +80,8 @@ export class HealthController {
               this.config.iam.organizationWriteRouteIntegrationEnabled &&
               this.config.iam.organizationWriteIdentityNativeExecutionEnabled
           },
-          pluginUserWrite: this.config.iam.pluginUserWriteMode
+          pluginUserWrite: this.config.iam.pluginUserWriteMode,
+          ...(this.config.sharedWritePhase !== "off" ? { sharedWritePhase: this.config.sharedWritePhase } : {})
         }
       };
     } finally {

@@ -3,11 +3,13 @@ import { loadConfig } from "./config.js";
 import { roleWriteEvidenceHeaders } from "./iam-role-write-evidence.js";
 import { IamRoleWriteService } from "./iam-role-write.service.js";
 
+import { SharedUserService } from "./shared-user.service.js";
+
 @Controller()
 export class IamRoleWriteController {
   private readonly config = loadConfig();
 
-  constructor(private readonly roleWrite: IamRoleWriteService) {}
+  constructor(private readonly roleWrite: IamRoleWriteService, private readonly shared: SharedUserService) {}
 
   @Get("internal/iam/role-write/readiness")
   async readiness(@Headers("x-identity-internal-token") token: string | undefined) {
@@ -194,6 +196,8 @@ export class IamRoleWriteController {
     @Res({ passthrough: true }) response: IamRoleWriteExpressResponse,
     @Body() _body: unknown
   ): Promise<unknown> {
+    const action = "v1/person/auth";
+    if (this.shared.owns(action)) return this.shared.direct(request, response, action);
     const upstream = await this.roleWrite.proxyPeopleAuth(request);
     response.status(upstream.status);
     response.setHeader("X-Identity-IAM-Role-Write", upstream.mode);

@@ -1,6 +1,7 @@
-const weakPasswords = [
+import { loadConfig } from "./config.js";
+
+const weakPasswords = new Set([
   "password123",
-  "password123!",
   "password123!",
   "admin123456!",
   "qwerty123!",
@@ -28,26 +29,41 @@ const weakPasswords = [
   "p@$$w0rd1234",
   "test12345678!",
   "hello1234567!"
-];
+]);
 
 export interface PasswordPolicyContext {
   username?: string | null;
   email?: string | null;
+  newEmail?: string | null;
 }
 
-export function validatePasswordPolicy(password: string, context: PasswordPolicyContext = {}): string[] {
+// Only validate newly supplied credentials here. Existing hashes still use
+// legacy-password's verifier, including when rotating an old password.
+export function validatePasswordPolicy(
+  password: string,
+  context: PasswordPolicyContext = {},
+  shared = loadConfig().sharedWritePhase !== "off"
+): string[] {
   const errors: string[] = [];
 
-  if (password.length < 8) {
+  if ((shared ? [...password].length : password.length) < 8) {
     errors.push("密码长度不能少于 8 个字符");
   }
+  // Retain the existing upper bound and reject values bcrypt would truncate.
   if (password.length > 64) {
     errors.push("密码长度不能超过 64 个字符");
+  }
+  if (shared && Buffer.byteLength(password, "utf8") > 72) {
+    errors.push("密码的 UTF-8 编码不能超过 72 字节");
+  }
+  if (shared && /[\0\uD800-\uDFFF]/u.test(password)) {
+    errors.push("密码不能包含空字符或无效的 Unicode 字符");
   }
   if (countCharacterCategories(password) < 3) {
     errors.push("密码必须在大写字母、小写字母、数字、特殊字符中至少包含 3 类");
   }
-  if (weakPasswords.includes(password.toLowerCase())) {
+  const normalized = password.toLowerCase();
+  if (weakPasswords.has(normalized) || (shared && normalized === "password1234!")) {
     errors.push("该密码过于常见，请选择更安全的密码");
   }
   if (containsAccountIdentifier(password, context)) {
@@ -77,7 +93,7 @@ function containsAccountIdentifier(password: string, context: PasswordPolicyCont
 }
 
 function normalizeAccountIdentifiers(context: PasswordPolicyContext): string[] {
-  const raw = [context.username, context.email].filter((value): value is string => typeof value === "string");
+  const raw = [context.username, context.email, context.newEmail].filter((value): value is string => typeof value === "string");
   const identifiers = new Set<string>();
   for (const value of raw) {
     const lower = value.trim().toLowerCase();

@@ -2,7 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { BadRequestException, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
 import { IdentitySessionRepository, InvalidRefreshTokenError } from "./identity-session.repository.js";
-import { JwtIssuerService } from "./jwt-issuer.service.js";
+import { JwtIssuerService, type VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { denyDeviceSnCredentialDerivation } from "./device-sn-source.js";
 import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
 import {
@@ -196,6 +196,11 @@ export class OidcService {
         message: `OIDC ${endpoint} endpoint is disabled for safe staged rollout.`
       });
     }
+  }
+
+  async userinfo(claims: VerifiedAccessToken) {
+    const user = this.config.sharedWritePhase === "off" ? claims : await this.requireLegacyUser(claims.uid);
+    return { sub: String(claims.uid), uid: claims.uid, preferred_username: user.username, roles: user.roles };
   }
 
   async authorize(
@@ -426,7 +431,7 @@ export class OidcService {
 
   private async requireLegacyUser(id: number): Promise<LegacyUserReadModel> {
     const user = await this.legacyReader.getUserById(id);
-    if (!user) {
+    if (!user || (this.config.sharedWritePhase !== "off" && user.status !== 10)) {
       throw new UnauthorizedException({
         code: "LEGACY_USER_NOT_FOUND",
         message: "Legacy user was not found."

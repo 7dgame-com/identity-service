@@ -1,4 +1,6 @@
 import { Module } from "@nestjs/common";
+import { SharedUserController } from "./shared-user.controller.js";
+import { SharedUserService } from "./shared-user.service.js";
 import { APP_GUARD, APP_INTERCEPTOR } from "@nestjs/core";
 import { DeviceSnAccessGuard } from "./device-sn-access.guard.js";
 import { AccountEmailRepository } from "./account-email.repository.js";
@@ -66,6 +68,7 @@ import { UsageBillingService } from "./usage-billing.service.js";
 @Module({
   controllers: [
     HealthController,
+    SharedUserController,
     IdentityController,
     LoginAuditController,
     AuthController,
@@ -84,6 +87,7 @@ import { UsageBillingService } from "./usage-billing.service.js";
   ],
   providers: [
     AccountLifecycleService,
+    SharedUserService,
     AccountEmailRepository,
     AccountEmailService,
     {

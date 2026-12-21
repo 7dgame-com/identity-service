@@ -7,6 +7,7 @@ import {
 } from "./account-lifecycle-operation.repository.js";
 import { AccountPasswordRepository } from "./account-password.repository.js";
 import { loadConfig } from "./config.js";
+import { finishRevocation } from "./shared-session-revocation.js";
 import { EmailDeliveryService } from "./email-delivery.service.js";
 import { IdentitySessionRepository } from "./identity-session.repository.js";
 import { LegacySessionRevocationService } from "./legacy-session-revocation.service.js";
@@ -16,7 +17,7 @@ import { validatePasswordPolicy } from "./password-policy.js";
 const requestResetSchema = z.object({
   email: z.string().trim().email(),
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyCodeSchema = z.object({
@@ -80,7 +81,7 @@ export class AccountPasswordResetService {
     const parsed = parseBody(requestResetSchema, payload);
     const email = parsed.email.toLowerCase();
     const user = await this.passwords.getCredentialByEmail(email);
-    if (!user || user.emailVerifiedAt === null) {
+    if (!user || user.emailVerifiedAt === null || (this.config.sharedWritePhase !== "off" && user.status !== 10)) {
       throw passwordError(400, "EMAIL_NOT_VERIFIED", "邮箱未验证，无法重置密码");
     }
 
@@ -134,16 +135,30 @@ export class AccountPasswordResetService {
       }
     };
 
+    const shared = this.config.sharedWritePhase !== "off";
+    if (shared && (!this.legacySessions.isConfigured() || !this.sessions.isConfigured())) {
+      throw new ServiceUnavailableException({ code: "SESSION_REVOCATION_REQUIRED", message: "会话撤销服务不可用" });
+    }
+    let committed = false;
     try {
+      if (shared) {
+        const pending = await this.operations.pendingRevocations(operationKey);
+        if (pending) {
+          committed = true;
+          await finishRevocation(this.operations, this.sessions, this.legacySessions, operationKey, pending, "password.reset");
+          return resetSuccess();
+        }
+      }
       const completed = await this.operations.findCompleted(operationKey);
       if (completed) {
+        if (shared) throw new HttpException({ code: "ALREADY_APPLIED", message: "操作已完成，请重新登录" }, 409);
         return resetSuccess();
       }
 
       await this.operations.begin(operation);
       const challenge = await this.challenges.verifyCode(email, parsed.code);
       const user = await this.passwords.getCredentialByEmail(email);
-      if (!user || user.id !== challenge.legacyUserId) {
+      if (!user || user.id !== challenge.legacyUserId || (shared && (user.status !== 10 || user.emailVerifiedAt === null))) {
         throw passwordError(400, "INVALID_CODE", "用户不存在");
       }
       const passwordErrors = validatePasswordPolicy(parsed.password, {
@@ -154,18 +169,25 @@ export class AccountPasswordResetService {
         throw validationError({ password: passwordErrors });
       }
 
+      if (shared) await this.operations.stageRevocations(operationKey, [user.id]);
+      if (shared) await this.challenges.consume(challenge.challengeKey);
       const changedUser = await this.passwords.changePassword(user, parsed.password);
-      await this.challenges.consume(challenge.challengeKey);
-      await this.operations.complete({
-        ...operation,
-        username: user.username,
-        user: changedUser
-      });
-      await this.sessions.revokeUserSessions(user.id);
-      await this.legacySessions.revokeUserSessions(user.id, "password.reset");
+      committed = shared;
+      if (!shared) await this.challenges.consume(challenge.challengeKey);
+      const completion = { ...operation, username: user.username, user: changedUser };
+      if (shared) {
+        // The pending entry already contains the revocation scope.
+        await this.operations.complete(completion, true).catch(() => undefined);
+        await finishRevocation(this.operations, this.sessions, this.legacySessions, operationKey, [user.id], "password.reset");
+      } else {
+        await this.operations.complete(completion);
+        await this.sessions.revokeUserSessions(user.id);
+        await this.legacySessions.revokeUserSessions(user.id, "password.reset");
+      }
 
       return resetSuccess();
     } catch (error) {
+      if (committed) throw error;
       if (error instanceof AccountLifecycleOperationInProgressError) {
         throw passwordError(409, "PASSWORD_RESET_OPERATION_IN_PROGRESS", "同一重置密码操作正在处理中");
       }

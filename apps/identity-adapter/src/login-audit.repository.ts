@@ -272,6 +272,8 @@ export class LoginAuditRepository implements OnModuleDestroy {
   }
 
   private async ensureSchema(): Promise<void> {
+    // Shared deployments are provisioned separately and have DML-only grants.
+    if (this.config.sharedWritePhase !== "off") return;
     if (!this.schemaReady) {
       this.schemaReady = this.createSchema();
     }

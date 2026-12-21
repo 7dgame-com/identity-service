@@ -51,6 +51,7 @@ export class EmailDeliveryService {
     try {
       response = await fetch(this.config.emailDelivery.webhookUrl, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify({
           type,

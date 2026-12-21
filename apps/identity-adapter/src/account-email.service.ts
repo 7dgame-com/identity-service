@@ -13,7 +13,7 @@ const emailChangeNativePaths = ["/v1/email/send-change-confirmation", "/v1/email
 const sendVerificationSchema = z.object({
   email: z.string().trim().email(),
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyEmailSchema = z.object({
@@ -24,7 +24,7 @@ const verifyEmailSchema = z.object({
 
 const sendChangeConfirmationSchema = z.object({
   locale: z.string().trim().optional(),
-  i18n: z.record(z.unknown()).optional()
+  i18n: z.record(z.string(), z.unknown()).optional()
 });
 
 const verifyChangeConfirmationSchema = z.object({
@@ -90,7 +90,7 @@ export class AccountEmailService {
     const user = await this.currentUser(request.authorization);
 
     if (path === "/v1/email/status") {
-      this.assertEmailVerifyNativeReady();
+      this.assertEmailVerifyNativeReady(true);
       return { status: 200, body: statusResponse(user) };
     }
     if (path === "/v1/email/send-verification") {
@@ -102,7 +102,7 @@ export class AccountEmailService {
       return { status: 200, body: await this.verify(user, payload) };
     }
     if (path === "/v1/email/cooldown") {
-      this.assertEmailVerifyNativeReady();
+      this.assertEmailVerifyNativeReady(true);
       return { status: 200, body: await this.cooldown(user, request.originalUrl) };
     }
     if (path === "/v1/email/send-change-confirmation") {
@@ -160,11 +160,16 @@ export class AccountEmailService {
       }
       await this.assertEmailNotBoundByOther(email, user.id);
       const verifiedAt = Math.floor(Date.now() / 1000);
-      const updatedUser = await this.emails.bindVerifiedEmail(user.id, email, verifiedAt);
-      await this.challenges.consume(challenge.challengeKey);
-      if (changeTokenRecord) {
-        await this.changeTokens.consume(changeTokenRecord.tokenKey);
-      }
+      const shared = this.config.sharedWritePhase !== "off";
+      const consume = async () => {
+        await this.challenges.consume(challenge.challengeKey);
+        if (changeTokenRecord) await this.changeTokens.consume(changeTokenRecord.tokenKey);
+      };
+      if (shared) await consume();
+      const updatedUser = shared
+        ? await this.emails.bindVerifiedEmail(user.id, email, verifiedAt, user)
+        : await this.emails.bindVerifiedEmail(user.id, email, verifiedAt);
+      if (!shared) await consume();
 
       return {
         success: true,
@@ -257,10 +262,12 @@ export class AccountEmailService {
       }
 
       const updatedAt = Math.floor(Date.now() / 1000);
-      const updatedUser = await this.emails.unbindEmail(user.id, updatedAt);
-      if (challengeKey) {
-        await this.challenges.consume(challengeKey);
-      }
+      const shared = this.config.sharedWritePhase !== "off";
+      if (shared && challengeKey) await this.challenges.consume(challengeKey);
+      const updatedUser = shared
+        ? await this.emails.unbindEmail(user.id, updatedAt, user)
+        : await this.emails.unbindEmail(user.id, updatedAt);
+      if (!shared && challengeKey) await this.challenges.consume(challengeKey);
 
       return {
         success: true,
@@ -319,14 +326,14 @@ export class AccountEmailService {
     }
 
     const user = await this.emails.getUserById(claims.uid);
-    if (!user) {
+    if (!user || (this.config.sharedWritePhase !== "off" && user.status !== 10)) {
       throw unauthorized("用户未登录");
     }
 
     return user;
   }
 
-  private assertEmailVerifyNativeReady(): void {
+  private assertEmailVerifyNativeReady(readOnly = false): void {
     if (!this.config.accountLifecycle.emailVerifyNativeEnabled) {
       throw new ServiceUnavailableException({
         code: "EMAIL_VERIFY_NATIVE_DISABLED",
@@ -345,7 +352,7 @@ export class AccountEmailService {
         message: "Identity database is required for native email verification."
       });
     }
-    if (!this.emailDelivery.isConfigured()) {
+    if ((!readOnly || this.config.sharedWritePhase === "off") && !this.emailDelivery.isConfigured()) {
       throw new ServiceUnavailableException({
         code: "EMAIL_WEBHOOK_NOT_CONFIGURED",
         message: "Email delivery webhook is not configured."

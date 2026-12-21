@@ -2,14 +2,19 @@ import { BadRequestException } from "@nestjs/common";
 import { z } from "zod";
 
 const positiveInteger = z.string().regex(/^[1-9]\d*$/).transform(Number).refine(Number.isSafeInteger);
-const timestamp = z.string().datetime({ offset: true }).transform((value) => new Date(value));
+const timestamp = z.string()
+  .transform((value) => value
+    .replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
+    .replace(/(T\d{2}:\d{2})(?=Z$|[+-]\d{2}:\d{2}$)/, "$1:00"))
+  .pipe(z.iso.datetime({ offset: true }))
+  .transform((value) => new Date(value));
 const querySchema = z.object({
   start_at: timestamp,
   end_at: timestamp,
   search: z.string().trim().max(255).optional(),
   role: z.enum(["root", "admin", "manager", "user", "other"]).optional(),
-  page: positiveInteger.default("1"),
-  pageSize: positiveInteger.refine((value) => value <= 100).default("20")
+  page: positiveInteger.prefault("1"),
+  pageSize: positiveInteger.refine((value) => value <= 100).prefault("20")
 }).refine((query) => query.start_at < query.end_at, { message: "Invalid date range" })
   .refine((query) => Number.isSafeInteger((query.page - 1) * query.pageSize), { message: "Invalid page" });
 

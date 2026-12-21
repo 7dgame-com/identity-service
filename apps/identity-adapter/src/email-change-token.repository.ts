@@ -85,6 +85,16 @@ export class EmailChangeTokenRepository implements OnModuleDestroy {
   async consume(tokenKey: string): Promise<void> {
     const pool = this.requirePool();
     await this.ensureSchema();
+    if (this.config.sharedWritePhase !== "off") {
+      const now = new Date();
+      const [result] = await pool.execute<ResultSetHeader>(
+        `UPDATE email_change_tokens SET consumed_at = ?
+         WHERE token_key = ? AND consumed_at IS NULL AND expires_at > ?`,
+        [now, tokenKey, now]
+      );
+      if (result.affectedRows !== 1) throw new EmailChangeTokenError(400, "INVALID_CODE", "验证凭据已使用或已过期");
+      return;
+    }
     await pool.execute(
       `UPDATE email_change_tokens
           SET consumed_at = COALESCE(consumed_at, ?)
@@ -119,6 +129,8 @@ export class EmailChangeTokenRepository implements OnModuleDestroy {
   }
 
   private async ensureSchema(): Promise<void> {
+    // Shared deployments are provisioned separately and have DML-only grants.
+    if (this.config.sharedWritePhase !== "off") return;
     if (!this.schemaReady) {
       this.schemaReady = this.createSchema();
     }

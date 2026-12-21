@@ -1,4 +1,5 @@
-import { Controller, Get, Headers, HttpException, HttpStatus, Param, Query, Res } from "@nestjs/common";
+import { Controller, Get, Headers, HttpException, HttpStatus, Inject, Optional, Param, Query, Res } from "@nestjs/common";
+import { SharedUserService } from "./shared-user.service.js";
 import { loadConfig } from "./config.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { IamRepository, type IdentityOrganizationShadowRow } from "./iam.repository.js";
@@ -18,11 +19,12 @@ export class PluginUserReadonlyController {
   private readonly config = loadConfig();
 
   constructor(
-    private readonly legacyReader: LegacyIdentityReader,
-    private readonly jwtIssuer: JwtIssuerService,
-    private readonly primaryRead: PluginUserPrimaryReadService,
-    private readonly loginAudit: LoginAuditService,
-    private readonly iamRepository: IamRepository
+    @Inject(LegacyIdentityReader) private readonly legacyReader: LegacyIdentityReader,
+    @Inject(JwtIssuerService) private readonly jwtIssuer: JwtIssuerService,
+    @Inject(PluginUserPrimaryReadService) private readonly primaryRead: PluginUserPrimaryReadService,
+    @Inject(LoginAuditService) private readonly loginAudit: LoginAuditService,
+    @Inject(IamRepository) private readonly iamRepository: IamRepository,
+    @Optional() @Inject(SharedUserService) private readonly shared?: SharedUserService
   ) {}
 
   @Get("v1/plugin-user/users")
@@ -32,11 +34,11 @@ export class PluginUserReadonlyController {
     @Headers("authorization") authorization?: string
   ) {
     this.assertEnabled();
-    const claims = this.currentUser(authorization);
+    const claims = await this.currentUser(authorization);
     const id = positiveInt(query.id);
 
     if (id !== null) {
-      await this.assertCan(claims, "user-management.view-user");
+      await this.assertCan(claims, "user-management.view-user", true);
       const result = await this.primaryRead.getUserById(id, claims);
       this.setSourceHeader(response, result.source);
       const user = result.data;
@@ -56,7 +58,7 @@ export class PluginUserReadonlyController {
       };
     }
 
-    await this.assertCan(claims, "user-management.list-users");
+    await this.assertCan(claims, "user-management.list-users", true);
     const page = positiveInt(query.page) ?? 1;
     const pageSize = positiveInt(query.pageSize) ?? 20;
     const status = query.status === undefined || query.status === "" ? undefined : Number(query.status);
@@ -88,7 +90,7 @@ export class PluginUserReadonlyController {
     @Query() query: Record<string, unknown>
   ) {
     this.assertEnabled();
-    const claims = this.currentUser(authorization);
+    const claims = await this.currentUser(authorization);
     const parsedId = positiveInt(legacyUserId);
     if (parsedId === null) {
       throw new HttpException(
@@ -130,7 +132,7 @@ export class PluginUserReadonlyController {
     @Query() query: Record<string, unknown>
   ) {
     this.assertEnabled();
-    const claims = this.currentUser(authorization);
+    const claims = await this.currentUser(authorization);
     const parsedOrganizationId = strictPositiveInt(organizationId);
     if (parsedOrganizationId === null) {
       throw new HttpException(
@@ -175,7 +177,7 @@ export class PluginUserReadonlyController {
     @Query() query: Record<string, unknown>
   ) {
     this.assertEnabled();
-    const claims = this.currentUser(authorization);
+    const claims = await this.currentUser(authorization);
     if (!claims.roles.some((role) => ELEVATED_ROLES.has(role))) throw this.organizationScopeDenied();
     this.assertLoginAuditEnabled();
     const organizationId = this.resolveAuditOrganizationScope(claims, query);
@@ -189,20 +191,22 @@ export class PluginUserReadonlyController {
 
     let members: LegacyAuditMember[];
     try {
-      if (!this.iamRepository.isConfigured()) throw this.organizationScopeDenied();
       members = await this.legacyReader.listOrganizationAuditMembers(organizationId);
-      const shadow = await this.iamRepository.listOrganizationMembershipsShadowForUsers(members.map((member) => member.id));
-      const byUser = new Map<number, IdentityOrganizationShadowRow[]>();
-      for (const membership of shadow) {
-        if (membership.legacyUserId === null) throw this.organizationScopeDenied();
-        const memberships = byUser.get(membership.legacyUserId) ?? [];
-        memberships.push(membership);
-        byUser.set(membership.legacyUserId, memberships);
-      }
-      for (const member of members) {
-        if (!member.organizations.some((organization) => organization.id === organizationId)
-          || !sameOrganizationMemberships(member, byUser.get(member.id) ?? [])) {
-          throw this.organizationScopeDenied();
+      // This snapshot includes every membership and direct role for each
+      // current member. Only the old dual-write path maintains a shadow copy.
+      if (members.some(member => !belongsToOrganization(member, organizationId))) throw this.organizationScopeDenied();
+      if (this.config.sharedWritePhase === "off") {
+        if (!this.iamRepository.isConfigured()) throw this.organizationScopeDenied();
+        const shadow = await this.iamRepository.listOrganizationMembershipsShadowForUsers(members.map(member => member.id));
+        const byUser = new Map<number, IdentityOrganizationShadowRow[]>();
+        for (const membership of shadow) {
+          if (membership.legacyUserId === null) throw this.organizationScopeDenied();
+          const memberships = byUser.get(membership.legacyUserId) ?? [];
+          memberships.push(membership);
+          byUser.set(membership.legacyUserId, memberships);
+        }
+        for (const member of members) {
+          if (!sameOrganizationMemberships(member, byUser.get(member.id) ?? [])) throw this.organizationScopeDenied();
         }
       }
     } catch {
@@ -324,6 +328,7 @@ export class PluginUserReadonlyController {
   }
 
   private async assertShadowMembershipMatches(user: LegacyUserReadModel): Promise<void> {
+    if (this.config.sharedWritePhase !== "off") return;
     if (!this.iamRepository.isConfigured()) {
       throw this.organizationScopeDenied();
     }
@@ -373,7 +378,7 @@ export class PluginUserReadonlyController {
     }
   }
 
-  private currentUser(authorization?: string): VerifiedAccessToken {
+  private async currentUser(authorization?: string): Promise<VerifiedAccessToken> {
     const token = bearerToken(authorization);
     if (!token) {
       throw new HttpException(
@@ -386,7 +391,11 @@ export class PluginUserReadonlyController {
     }
 
     try {
-      return this.jwtIssuer.verifyAccessToken(token);
+      const claims = this.jwtIssuer.verifyAccessToken(token);
+      if (this.config.sharedWritePhase === "off") return claims;
+      const actor = await this.legacyReader.getUserById(claims.uid);
+      if (!actor || actor.id !== claims.uid || actor.status !== 10) throw new Error("Inactive account");
+      return { ...claims, username: actor.username, roles: actor.roles };
     } catch {
       throw new HttpException(
         {
@@ -398,14 +407,15 @@ export class PluginUserReadonlyController {
     }
   }
 
-  private async assertCan(claims: VerifiedAccessToken, permission: string): Promise<void> {
-    if (claims.roles.some((role) => ELEVATED_ROLES.has(role))) {
-      return;
-    }
-
-    const permissions = await this.legacyReader.listUserPermissions(claims.uid);
-    if (permissions.some((item) => item.name === permission)) {
-      return;
+  private async assertCan(claims: VerifiedAccessToken, permission: string, managementRoute = false): Promise<void> {
+    if (managementRoute && this.config.sharedWritePhase === "access") {
+      // Management reads require both route and named grants. The audit-only
+      // routes have their own organization scope and current-role checks.
+      if (await this.shared?.authorize(claims.uid, "v1/plugin-user/users", permission)) return;
+    } else {
+      if (claims.roles.some(role => ELEVATED_ROLES.has(role))) return;
+      const permissions = await this.legacyReader.listUserPermissions(claims.uid);
+      if (permissions.some(item => item.name === permission)) return;
     }
 
     throw new HttpException(
@@ -424,7 +434,7 @@ export class PluginUserReadonlyController {
   }
 }
 
-function belongsToOrganization(user: LegacyUserReadModel, organizationId: number): boolean {
+function belongsToOrganization(user: Pick<LegacyUserReadModel, "organizations">, organizationId: number): boolean {
   return user.organizations.some((organization) => Number(organization.id) === organizationId);
 }
 
