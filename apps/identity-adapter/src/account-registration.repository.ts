@@ -20,6 +20,7 @@ export interface NativeWechatRegisterInput extends NativeRegisterInput {
 export interface NativeMiniDevRegisterInput extends NativeRegisterInput {
   subjectHash: string;
   unionHash: string | null;
+  unionExactHash?: string;
 }
 
 export function miniDevRegistrationEnabled(config: IdentityConfig): boolean {
@@ -88,7 +89,9 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
         [input.subjectHash, input.unionHash]
       );
       if (bound.length) throw conflict();
-      if (input.unionHash !== null) {
+      if (input.unionExactHash !== undefined) {
+        if (!input.unionHash || !await unclaimedOfficialScan(connection, input.unionHash, input.unionExactHash)) throw conflict();
+      } else if (input.unionHash !== null) {
         const [official] = await connection.execute<RowDataPacket[]>(
           "SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256) = ? LIMIT 1 FOR UPDATE",
           [input.unionHash]
@@ -260,6 +263,41 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
       connectionLimit: 5,
       namedPlaceholders: false
     });
+  }
+}
+
+// A legacy QR scan can create a wechat row before a user signs up. The caller
+// must have seen exactly that UnionID. Recheck ownership under the write lock
+// without reading raw identifiers into the service or changing the scan.
+async function unclaimedOfficialScan(connection: PoolConnection, unionHash: string, exactHash: string): Promise<boolean> {
+  const [rows] = await connection.execute<RowDataPacket[]>(
+    `SELECT id, user_id, SHA2(unionid,256) AS exact_hash, SHA2(LOWER(TRIM(openid)),256) AS open_hash,
+            (CHAR_LENGTH(openid) > 0 AND openid NOT REGEXP '[[:space:]]'
+             AND unionid NOT REGEXP '[[:space:]]') AS valid_ids
+       FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256) = ? LIMIT 2 FOR UPDATE`,
+    [unionHash]
+  );
+  if (rows.length !== 1) return false;
+  const row = rows[0];
+  if (row.user_id !== null || row.exact_hash !== exactHash || row.valid_ids !== 1 || !row.open_hash) return false;
+
+  const exists = async (sql: string, params: (string | number)[]) => {
+    const [matches] = await connection.execute<RowDataPacket[]>(sql + " LIMIT 1 FOR UPDATE", params);
+    return matches.length > 0;
+  };
+  // Hash each column independently: the legacy tables may use different collations.
+  if (await exists("SELECT 1 FROM wechat WHERE id <> ? AND SHA2(LOWER(TRIM(openid)),256) = ?", [row.id, row.open_hash]) ||
+      await exists("SELECT 1 FROM wx WHERE user_id IS NOT NULL AND SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash]) ||
+      await exists("SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash])) return false;
+  try {
+    return !await exists(
+      "SELECT 1 FROM auth_identities WHERE SHA2(LOWER(TRIM(openid)),256) = ? OR SHA2(LOWER(TRIM(unionid)),256) = ?",
+      [row.open_hash, unionHash]
+    );
+  } catch (error) {
+    // Only the optional OAuth schema may be absent. Denied access is not evidence of absence.
+    if (error instanceof Error && "code" in error && error.code === "ER_NO_SUCH_TABLE") return true;
+    throw error;
   }
 }
 

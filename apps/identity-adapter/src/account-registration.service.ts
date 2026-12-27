@@ -35,8 +35,9 @@ const miniDevRegisterSchema = z.object({
   username: z.string().min(1).refine(name => name === name.trim() && [...name].length <= 255 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(name)),
   password: registerSchema.shape.password,
   subjectHash: miniHash,
-  unionHash: miniHash.nullable()
-}).strict();
+  unionHash: miniHash.nullable(),
+  unionExactHash: miniHash.optional()
+}).strict().refine(input => input.unionExactHash === undefined || input.unionHash !== null);
 
 @Injectable()
 export class AccountRegistrationService {

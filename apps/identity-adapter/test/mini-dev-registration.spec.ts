@@ -14,6 +14,8 @@ vi.mock("../src/legacy-password.js", () => ({ hashLegacyPassword: async () => "f
 const secret = "fixture-internal-writer";
 const dev = "bujiaban_development";
 const payload = { username: "visitor", password: "Spring!9485", subjectHash: "a".repeat(64), unionHash: "b".repeat(64) };
+const exact = { ...payload, unionExactHash: "c".repeat(64) };
+const scan = { id: 2, user_id: null, valid_ids: 1, exact_hash: exact.unionExactHash, open_hash: "d".repeat(64) };
 const token = { accessToken: "fixture-access", refreshToken: "fixture-refresh", expires: "2099-01-01" };
 
 afterEach(() => {
@@ -124,14 +126,74 @@ describe("internal mini program development registration", () => {
     expect(pool.getConnection).not.toHaveBeenCalled();
   });
 
-  it("accepts only the four explicit fields and applies the existing password policy", async () => {
+  it("accepts only explicit fields and matching hash formats, and applies the existing password policy", async () => {
     const { registration, operations } = fixture();
     for (const change of [{ role: "root" }, { username: " visitor" }, { username: "" }, { username: "a\nb" },
       { password: "weak" }, { password: "Visitor!9485" }, { subjectHash: "A".repeat(64) },
-      { subjectHash: "a".repeat(63) }, { unionHash: undefined }, { unionHash: "invalid" }]) {
+      { subjectHash: "a".repeat(63) }, { unionHash: undefined }, { unionHash: "invalid" },
+      { unionExactHash: null }, { unionExactHash: "C".repeat(64) }, { unionExactHash: "c".repeat(63) },
+      { unionHash: null, unionExactHash: exact.unionExactHash }, { unionid: "raw" }]) {
       await expect(registration.registerMiniDev({ ...payload, ...change }, secret)).rejects.toMatchObject({ status: 400 });
     }
     expect(operations.begin).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original collision rule when the API did not attest to an unclaimed scan", async () => {
+    const { registration, conn } = fixture();
+    conn.execute.mockResolvedValueOnce([[]]).mockResolvedValueOnce([[scan]]);
+    await expect(registration.registerMiniDev(payload, secret)).rejects.toMatchObject({ status: 409 });
+    expect(conn.rollback).toHaveBeenCalledOnce();
+    expect(conn.execute).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])("rechecks an unclaimed scan under lock, with optional OAuth schema present=%s", async present => {
+    const { registration, conn, operations } = fixture();
+    const execute = conn.execute.getMockImplementation()!;
+    conn.execute.mockImplementation(async (sql, params) => {
+      if (sql.includes("AS exact_hash")) return [[scan]];
+      if (!present && sql.includes("FROM auth_identities")) throw Object.assign(new Error(), { code: "ER_NO_SUCH_TABLE" });
+      return execute(sql, params);
+    });
+    await expect(registration.registerMiniDev(exact, secret)).resolves.toEqual({ success: true, uid: 41, token });
+    const checks = conn.execute.mock.calls.slice(1, 6);
+    expect(checks.every(([sql]) => sql.endsWith("FOR UPDATE"))).toBe(true);
+    expect(checks.map(([, parameters]) => parameters)).toEqual([
+      [exact.unionHash], [scan.id, scan.open_hash], [scan.open_hash], [scan.open_hash], [scan.open_hash, exact.unionHash]
+    ]);
+    expect(conn.execute.mock.calls.some(([sql]) => /(?:UPDATE|INTO) wechat\b/.test(sql))).toBe(false);
+    expect(conn.commit).toHaveBeenCalledOnce();
+    for (const value of [exact.unionExactHash, scan.open_hash]) {
+      expect(JSON.stringify(operations.begin.mock.calls)).not.toContain(value);
+    }
+  });
+
+  it.each([
+    { rows: [] }, { rows: [scan, scan] }, { rows: [{ ...scan, user_id: 7 }] },
+    { rows: [{ ...scan, exact_hash: "e".repeat(64) }] }, { rows: [{ ...scan, valid_ids: 0 }] }
+  ])("rejects a vanished, ambiguous, owned, changed or malformed scan %#", async ({ rows }) => {
+    const { registration, conn, issuer } = fixture();
+    conn.execute.mockResolvedValueOnce([[]]).mockResolvedValueOnce([rows]);
+    await expect(registration.registerMiniDev(exact, secret)).rejects.toMatchObject({ status: 409 });
+    expect(conn.rollback).toHaveBeenCalledOnce();
+    expect(issuer.issueRegisteredUser).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["FROM wechat WHERE id", "", 409], ["FROM wx WHERE", "", 409], ["FROM user WHERE", "", 409],
+    ["FROM auth_identities", "", 409], ["FROM wx WHERE", "ER_NO_SUCH_TABLE", 503],
+    ["FROM auth_identities", "ER_TABLEACCESS_DENIED_ERROR", 503], ["FROM auth_identities", "ER_BAD_FIELD_ERROR", 503]
+  ] as const)("fails closed on %s lookup (error=%s)", async (target, code, status) => {
+    const { registration, conn, issuer } = fixture();
+    conn.execute.mockImplementation(async sql => {
+      if (sql.includes("AS exact_hash")) return [[scan]];
+      if (!sql.includes(target)) return [[]];
+      if (code) throw Object.assign(new Error("private"), { code });
+      return [[{ id: 7 }]];
+    });
+    await expect(registration.registerMiniDev(exact, secret)).rejects.toMatchObject({ status });
+    expect(conn.rollback).toHaveBeenCalledOnce();
+    expect(conn.execute.mock.calls.some(([sql]) => sql.includes("INSERT INTO user"))).toBe(false);
+    expect(issuer.issueRegisteredUser).not.toHaveBeenCalled();
   });
 
   it("allows a verified subject without a UnionID and does not associate an official-account row", async () => {
