@@ -1,4 +1,7 @@
-import { BadRequestException, HttpException, Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { timingSafeEqual } from "node:crypto";
+import {
+  BadRequestException, HttpException, Injectable, NotFoundException, ServiceUnavailableException, UnauthorizedException
+} from "@nestjs/common";
 import { z } from "zod";
 import {
   AccountLifecycleOperationInProgressError,
@@ -7,6 +10,8 @@ import {
 } from "./account-lifecycle-operation.repository.js";
 import {
   AccountRegistrationRepository,
+  miniDevRegistrationEnabled,
+  NativeMiniDevRegisterInput,
   NativeRegistrationError,
   NativeRegisterInput,
   NativeWechatRegisterInput
@@ -24,6 +29,14 @@ const registerSchema = z.object({
 const wechatRegisterSchema = registerSchema.extend({
   token: z.string().trim().min(1).max(255)
 });
+
+const miniHash = z.string().regex(/^[a-f0-9]{64}$/);
+const miniDevRegisterSchema = z.object({
+  username: z.string().min(1).refine(name => name === name.trim() && [...name].length <= 255 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(name)),
+  password: registerSchema.shape.password,
+  subjectHash: miniHash,
+  unionHash: miniHash.nullable()
+}).strict();
 
 @Injectable()
 export class AccountRegistrationService {
@@ -65,6 +78,29 @@ export class AccountRegistrationService {
     );
   }
 
+  // Only the internal account writer may call this after both devices approved registration.
+  async registerMiniDev(payload: unknown, token: string | undefined, phase?: string) {
+    if (!miniDevRegistrationEnabled(this.config)) throw new NotFoundException();
+    const secret = this.config.iam.internalToken;
+    if (!secret) throw new ServiceUnavailableException();
+    if (typeof token !== "string" || Buffer.byteLength(secret) !== Buffer.byteLength(token) ||
+        !timingSafeEqual(Buffer.from(secret), Buffer.from(token))) throw new UnauthorizedException();
+    if (phase !== undefined && phase !== this.config.sharedWritePhase) throw new ServiceUnavailableException();
+    const parsed = miniDevRegisterSchema.safeParse(payload);
+    if (!parsed.success) throw new BadRequestException("Invalid registration request");
+    this.assertNativeReady();
+    try {
+      if (!await this.registrationRepository.miniDevReady()) throw new ServiceUnavailableException();
+      const result = await this.createAndIssueToken(parsed.data, {});
+      const { accessToken, refreshToken, expires } = result.token;
+      return { success: true, uid: result.uid, token: { accessToken, refreshToken, expires } };
+    } catch (error) {
+      // Do not expose any database parameters or upstream credentials through logs or responses.
+      if (error instanceof HttpException && [400, 409].includes(error.getStatus())) throw error;
+      throw new ServiceUnavailableException();
+    }
+  }
+
   private async registerStandard(payload: unknown, context: RequestContext): Promise<RegisterResponse> {
     const parsed = this.parseRegisterPayload(payload);
     return this.createAndIssueToken(parsed, context);
@@ -84,13 +120,15 @@ export class AccountRegistrationService {
   }
 
   private async createAndIssueToken(
-    input: NativeRegisterInput | NativeWechatRegisterInput,
+    input: NativeRegisterInput | NativeWechatRegisterInput | NativeMiniDevRegisterInput,
     context: RequestContext
   ): Promise<RegisterResponse> {
     this.assertPasswordPolicy(input);
-    const operationType = "wechatToken" in input ? "register.wechat" : "register.standard";
-    const operationKey =
-      "wechatToken" in input
+    const mini = "subjectHash" in input;
+    const operationType = mini ? "register.mini-dev" : "wechatToken" in input ? "register.wechat" : "register.standard";
+    const operationKey = mini
+      ? operationKeyForRegister("mini-dev", [input.subjectHash, input.unionHash ?? "", input.username])
+      : "wechatToken" in input
         ? operationKeyForRegister("wechat", [input.wechatToken, input.username, input.email ?? "", input.password])
         : operationKeyForRegister("standard", [input.username, input.email ?? "", input.password]);
     const operation = {
@@ -100,7 +138,7 @@ export class AccountRegistrationService {
       email: input.email ?? null,
       metadata: {
         provider: "identity-service",
-        path: "wechatToken" in input ? "/v1/wechat/register" : "/v1/auth/register"
+        path: mini ? "/internal/account/mini-dev-register" : "wechatToken" in input ? "/v1/wechat/register" : "/v1/auth/register"
       }
     };
 
@@ -121,8 +159,9 @@ export class AccountRegistrationService {
       }
 
       await this.operations.begin(operation);
-      const user =
-        "wechatToken" in input
+      const user = mini
+        ? await this.registrationRepository.registerMiniDev(input)
+        : "wechatToken" in input
           ? await this.registrationRepository.registerWechat(input)
           : await this.registrationRepository.register(input);
       await this.operations.complete({

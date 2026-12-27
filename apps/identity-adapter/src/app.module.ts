@@ -13,6 +13,7 @@ import { AccountPasswordRepository } from "./account-password.repository.js";
 import { AccountPasswordResetService } from "./account-password-reset.service.js";
 import { AccountPasswordService } from "./account-password.service.js";
 import { AccountRegistrationRepository } from "./account-registration.repository.js";
+import { MiniDevRegistrationController } from "./mini-dev-registration.controller.js";
 import { AccountRegistrationService } from "./account-registration.service.js";
 import { AuthController } from "./auth.controller.js";
 import { HealthController } from "./health.controller.js";
@@ -74,6 +75,7 @@ import { UsageBillingService } from "./usage-billing.service.js";
     LoginAuditController,
     AuthController,
     AccountLifecycleController,
+    MiniDevRegistrationController,
     InvitationDiagnosticsController,
     InternalAuthController,
     InternalSessionController,

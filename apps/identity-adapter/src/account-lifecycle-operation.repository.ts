@@ -278,7 +278,7 @@ export class AccountLifecycleOperationRepository implements OnModuleDestroy {
   }
 }
 
-export function operationKeyForRegister(kind: "standard" | "wechat", parts: string[]): string {
+export function operationKeyForRegister(kind: "standard" | "wechat" | "mini-dev", parts: string[]): string {
   const digest = createHash("sha256").update(parts.map((part) => part.trim().toLowerCase()).join("\u001f")).digest("hex");
   return `register:${kind}:${digest.slice(0, 48)}`;
 }

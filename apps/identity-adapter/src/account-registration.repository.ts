@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import { loadConfig } from "./config.js";
+import { type IdentityConfig, loadConfig } from "./config.js";
 import { hashLegacyPassword } from "./legacy-password.js";
 import { LegacyUserReadModel } from "./legacy-identity.reader.js";
 import { hasExistingAccountData } from "./shared-user-permissions.js";
@@ -14,6 +14,16 @@ export interface NativeRegisterInput {
 
 export interface NativeWechatRegisterInput extends NativeRegisterInput {
   wechatToken: string;
+}
+
+export interface NativeMiniDevRegisterInput extends NativeRegisterInput {
+  subjectHash: string;
+  unionHash: string | null;
+}
+
+export function miniDevRegistrationEnabled(config: IdentityConfig): boolean {
+  return config.sharedWritePhase === "access" &&
+    config.legacyDb.name === "bujiaban_development" && config.legacyWriteDb.name === "bujiaban_development";
 }
 
 export class NativeRegistrationError extends Error {
@@ -54,6 +64,49 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
     } catch (error) {
       await rollbackQuietly(connection);
       throw normalizeWriteError(error);
+    } finally {
+      connection.release();
+    }
+  }
+
+  // Check the operator-provisioned opt-in before reserving an operation in Identity.
+  async miniDevReady(): Promise<boolean> {
+    if (!this.pool || !miniDevRegistrationEnabled(this.config)) return false;
+    await this.pool.execute("SELECT user_id, subject_hash, union_hash FROM wechat_mini_dev_binding LIMIT 0");
+    return true;
+  }
+
+  async registerMiniDev(input: NativeMiniDevRegisterInput): Promise<LegacyUserReadModel> {
+    if (!miniDevRegistrationEnabled(this.config)) throw new NativeRegistrationError(404, "Not found");
+    const connection = await this.requireConnection();
+    const conflict = () => new NativeRegistrationError(409, { code: "REGISTRATION_CONFLICT", message: "无法注册或绑定此账号" });
+    try {
+      await connection.beginTransaction();
+      const [bound] = await connection.execute<RowDataPacket[]>(
+        "SELECT 1 FROM wechat_mini_dev_binding WHERE subject_hash = ? OR union_hash = ? LIMIT 1",
+        [input.subjectHash, input.unionHash]
+      );
+      if (bound.length) throw conflict();
+      if (input.unionHash !== null) {
+        const [official] = await connection.execute<RowDataPacket[]>(
+          "SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256) = ? LIMIT 1 FOR UPDATE",
+          [input.unionHash]
+        );
+        if (official.length) throw conflict();
+      }
+
+      const user = await this.insertUser(connection, input);
+      // The two unique constraints also protect concurrent attempts after the checks above.
+      await connection.execute(
+        "INSERT INTO wechat_mini_dev_binding (user_id, subject_hash, union_hash) VALUES (?, ?, ?)",
+        [user.id, input.subjectHash, input.unionHash]
+      );
+      await connection.commit();
+      return user;
+    } catch (error) {
+      await rollbackQuietly(connection);
+      if (error instanceof NativeRegistrationError || isDuplicateKeyError(error)) throw conflict();
+      throw new NativeRegistrationError(503, { code: "REGISTRATION_UNAVAILABLE", message: "注册服务暂时不可用" });
     } finally {
       connection.release();
     }
@@ -118,11 +171,14 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
     }
 
     await connection.execute(`INSERT INTO user_info (user_id) VALUES (?)`, [userId]);
-    await connection.execute(
+    const [assigned] = await connection.execute<ResultSetHeader>(
       `INSERT IGNORE INTO auth_assignment (item_name, user_id, created_at)
        VALUES (?, ?, ?)`,
       ["user", String(userId), now]
     );
+    if ("subjectHash" in input && assigned.affectedRows !== 1) {
+      throw new Error("Expected the standard user role assignment");
+    }
 
     return {
       id: userId,
