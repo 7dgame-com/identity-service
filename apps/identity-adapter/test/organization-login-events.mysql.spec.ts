@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import "reflect-metadata";
 import { generateKeyPairSync } from "node:crypto";
 import type { INestApplication } from "@nestjs/common";
@@ -33,7 +34,7 @@ describe.skipIf(!port)("organization login events with MySQL and real HTTP login
   const baseQuery = { organization_id: "7", start_at: "2026-09-25T00:00:00+08:00", end_at: "2026-09-27T00:00:00+08:00" };
 
   beforeAll(async () => {
-    connection = await mysql.createConnection({ host: "127.0.0.1", port: Number(port), user: "root", password });
+    connection = await mysql.createConnection({ ...mysqlServerKey("IDENTITY_DB"), host: "127.0.0.1", port: Number(port), user: "root", password });
     await connection.query(`CREATE DATABASE ${database}`);
     await connection.query(`USE ${database}`);
     for (const prefix of ["LEGACY_DB", "IDENTITY_DB"]) {

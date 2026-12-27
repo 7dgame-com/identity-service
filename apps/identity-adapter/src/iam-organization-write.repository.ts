@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 import type { LegacyOrganization } from "./legacy-identity.reader.js";
 
 export type OrganizationWriteOperationStatus = "pending" | "legacy_completed" | "completed" | "failed";
@@ -56,6 +57,7 @@ export class IamOrganizationWriteRepository implements OnModuleDestroy {
     const { identityDb } = this.config;
     this.pool = identityDb.host && identityDb.user
       ? mysql.createPool({
+          ...mysqlServerKey("IDENTITY_DB"),
           host: identityDb.host,
           port: identityDb.port,
           database: identityDb.name,

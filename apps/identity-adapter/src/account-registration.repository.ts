@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { type IdentityConfig, loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 import { hashLegacyPassword } from "./legacy-password.js";
 import { LegacyUserReadModel } from "./legacy-identity.reader.js";
 import { hasExistingAccountData } from "./shared-user-permissions.js";
@@ -249,6 +250,7 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("LEGACY_WRITE_DB"),
       host: legacyWriteDb.host,
       port: legacyWriteDb.port,
       database: legacyWriteDb.name,

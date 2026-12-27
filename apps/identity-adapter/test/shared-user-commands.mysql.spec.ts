@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import mysql, { type Pool, type PoolConnection, type RowDataPacket } from "mysql2/promise";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountRegistrationRepository } from "../src/account-registration.repository.js";
@@ -26,6 +27,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
       throw new Error("Disposable MySQL on loopback required");
     }
     pool = mysql.createPool({
+      ...mysqlServerKey("IDENTITY_DB"),
       host: "127.0.0.1", port, user: process.env.IDENTITY_DB_USER ?? "root", password: process.env.IDENTITY_DB_PASSWORD
     });
     const setup = await pool.getConnection();

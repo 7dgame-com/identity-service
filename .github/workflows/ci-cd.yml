@@ -94,6 +94,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Pin the disposable MySQL service's authentication key
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: |
+          key="$RUNNER_TEMP/mysql-service-public.pem"
+          docker cp "$MYSQL_SERVICE_ID:/var/lib/mysql/public_key.pem" "$key"
+          test -s "$key"
+          echo "IDENTITY_DB_SERVER_PUBLIC_KEY=$key" >> "$GITHUB_ENV"
+          echo "LEGACY_DB_SERVER_PUBLIC_KEY=$key" >> "$GITHUB_ENV"
+
       - name: Run write-ledger MySQL integration tests
         env:
           NODE_ENV: test

@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import mysql from "mysql2/promise";
@@ -521,7 +522,7 @@ function safeMysqlTestTarget(): MysqlTestTarget {
 }
 
 async function ageOperation(target: MysqlTestTarget, operationKey: string): Promise<void> {
-  const connection = await mysql.createConnection(target);
+  const connection = await mysql.createConnection({ ...target, ...mysqlServerKey("IDENTITY_DB") });
   try {
     await connection.execute(
       "UPDATE identity_organization_write_operations SET requested_at = DATE_SUB(UTC_TIMESTAMP(3), INTERVAL 10 MINUTE) WHERE operation_key = ?",
@@ -533,7 +534,7 @@ async function ageOperation(target: MysqlTestTarget, operationKey: string): Prom
 }
 
 async function setOperationMode(target: MysqlTestTarget, operationKey: string, mode: string): Promise<void> {
-  const connection = await mysql.createConnection(target);
+  const connection = await mysql.createConnection({ ...target, ...mysqlServerKey("IDENTITY_DB") });
   try {
     await connection.execute("UPDATE identity_organization_write_operations SET mode = ? WHERE operation_key = ?", [mode, operationKey]);
   } finally {
@@ -542,7 +543,7 @@ async function setOperationMode(target: MysqlTestTarget, operationKey: string, m
 }
 
 async function cleanup(target: MysqlTestTarget, ids: { operationKeys: string[]; legacyUserId: number; legacyOrganizationId: number }) {
-  const connection = await mysql.createConnection(target);
+  const connection = await mysql.createConnection({ ...target, ...mysqlServerKey("IDENTITY_DB") });
   try {
     await connection.execute("DELETE FROM identity_organization_memberships_candidate WHERE legacy_user_id = ?", [ids.legacyUserId]);
     await connection.execute("DELETE FROM identity_organization_membership_snapshots WHERE legacy_user_id = ?", [ids.legacyUserId]);

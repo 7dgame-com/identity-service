@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 
 export interface PluginUserTemporaryAuthorizationGrantInput {
   legacyUserId: number;
@@ -270,6 +271,7 @@ export class PluginUserTemporaryAuthorizationRepository implements OnModuleDestr
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("LEGACY_WRITE_DB"),
       host: legacyWriteDb.host,
       port: legacyWriteDb.port,
       database: legacyWriteDb.name,

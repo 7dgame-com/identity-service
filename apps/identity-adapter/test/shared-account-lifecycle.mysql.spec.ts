@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import mysql, { type Connection } from "mysql2/promise";
@@ -50,7 +51,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared accou
     if (process.env.NODE_ENV === "production" || !password || !Number.isInteger(port) || port <= 0 || port > 65535) {
       throw new Error("Explicit disposable loopback MySQL credentials required");
     }
-    db = await mysql.createConnection({ host: "127.0.0.1", user, password, port });
+    db = await mysql.createConnection({ ...mysqlServerKey("IDENTITY_DB"), host: "127.0.0.1", user, password, port });
     await db.query("CREATE DATABASE ?? CHARACTER SET utf8mb4", [database]);
     created = true;
     await db.query("USE ??", [database]);

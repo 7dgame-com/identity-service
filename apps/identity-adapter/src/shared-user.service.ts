@@ -6,6 +6,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 import mysql, { type Pool, type PoolConnection } from "mysql2/promise";
 import { AccountLifecycleOperationRepository } from "./account-lifecycle-operation.repository.js";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 import { IdentitySessionRepository } from "./identity-session.repository.js";
 import { JwtIssuerService } from "./jwt-issuer.service.js";
 import { LegacySessionRevocationService } from "./legacy-session-revocation.service.js";
@@ -67,6 +68,7 @@ export class SharedUserService implements OnModuleDestroy {
     const db = this.config.legacyWriteDb;
     if (this.phase === "off" || !db.host || !db.user || db.name !== this.config.legacyDb.name) throw unavailable();
     this.pool ??= mysql.createPool({
+      ...mysqlServerKey("LEGACY_WRITE_DB"),
       host: db.host, port: db.port, user: db.user, password: db.password,
       database: db.name, connectionLimit: 8, queueLimit: 32, connectTimeout: 3000
     });

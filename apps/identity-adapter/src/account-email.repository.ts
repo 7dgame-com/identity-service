@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 
 export interface EmailUserProfile {
   id: number;
@@ -131,6 +132,7 @@ export class AccountEmailRepository implements OnModuleDestroy {
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("LEGACY_WRITE_DB"),
       host: legacyWriteDb.host,
       port: legacyWriteDb.port,
       database: legacyWriteDb.name,

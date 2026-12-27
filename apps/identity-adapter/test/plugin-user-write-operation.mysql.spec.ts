@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it } from "vitest";
 import mysql, { ResultSetHeader } from "mysql2/promise";
@@ -277,7 +278,7 @@ function safeMysqlTestTarget(): MysqlTestTarget {
 }
 
 async function deleteTestOperation(target: MysqlTestTarget, operationKey: string): Promise<number> {
-  const connection = await mysql.createConnection(target);
+  const connection = await mysql.createConnection({ ...target, ...mysqlServerKey("IDENTITY_DB") });
   try {
     const [result] = await connection.execute<ResultSetHeader>(
       "DELETE FROM plugin_user_write_operations WHERE operation_key = ?",

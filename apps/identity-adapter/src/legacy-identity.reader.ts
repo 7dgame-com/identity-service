@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 import { assertReadonlySql } from "./readonly-write.guard.js";
 
 export interface LegacyRole {
@@ -691,6 +692,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("LEGACY_DB"),
       host: legacyDb.host,
       port: legacyDb.port,
       database: legacyDb.name,

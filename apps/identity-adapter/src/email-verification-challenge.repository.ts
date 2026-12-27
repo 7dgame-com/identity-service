@@ -3,6 +3,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, type PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { withChallengeLock } from "./shared-challenge-lock.js";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 
 export interface EmailVerificationChallenge {
   id: number;
@@ -250,6 +251,7 @@ export class EmailVerificationChallengeRepository implements OnModuleDestroy {
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("IDENTITY_DB"),
       host: identityDb.host,
       port: identityDb.port,
       database: identityDb.name,

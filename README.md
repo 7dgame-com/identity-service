@@ -61,6 +61,25 @@ identity-service as the stable contract and must not bind directly to Keycloak.
 - Keycloak is deployed only as an empty realm placeholder in this phase.
 - Legacy auth remains the source of truth until a later spec explicitly switches traffic.
 
+## MySQL server public keys
+
+For a cold `caching_sha2_password` login without TLS, mount the trusted RSA public
+key PEM file for each MySQL server read-only in the adapter container. Point
+`IDENTITY_DB_SERVER_PUBLIC_KEY` at the identity server's file and
+`LEGACY_DB_SERVER_PUBLIC_KEY` at the legacy server's file. The legacy writer
+uses the legacy key unless `LEGACY_WRITE_DB_SERVER_PUBLIC_KEY` specifies a
+different file. Restart the adapter after a key change. Unset options preserve
+mysql2 defaults. A missing or invalid configured file stops pool creation.
+
+The MySQL integration job copies the disposable service's own public key into
+the runner's temporary directory. To repeat the tests locally, use a fresh
+MySQL 8.4 container with its default data volume, copy its public key with
+`docker cp "$container:/var/lib/mysql/public_key.pem" "$test_dir/public_key.pem"`,
+and export both key paths pointing to that file for the test commands in
+`.github/workflows/ci-cd.yml`. Never commit this file or enable unauthenticated
+key retrieval. Pinning protects the password exchange only. For transport
+encryption use verified TLS.
+
 ## Phase 3.5 Login Audit
 
 Login audit is optional and disabled by default. It records successful login

@@ -1,3 +1,4 @@
+import { mysqlServerKey } from "../src/mysql-server-key.js";
 import "reflect-metadata";
 import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -20,7 +21,7 @@ describe.skipIf(!port)("device SN sessions against MySQL", () => {
   let tokens: TokenIssuanceService;
 
   beforeAll(async () => {
-    connection = await mysql.createConnection({ host: "127.0.0.1", port: Number(port), user: "root",
+    connection = await mysql.createConnection({ ...mysqlServerKey("IDENTITY_DB"), host: "127.0.0.1", port: Number(port), user: "root",
       password: process.env.DEVICE_SN_MYSQL_TEST_PASSWORD ?? "", multipleStatements: true });
     await connection.query(`CREATE DATABASE ${database}`);
     await connection.query(`USE ${database}`);

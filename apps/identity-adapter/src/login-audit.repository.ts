@@ -1,6 +1,7 @@
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
+import { mysqlServerKey } from "./mysql-server-key.js";
 import type { OrganizationLoginEvent, OrganizationLoginEventQuery } from "./organization-login-events.js";
 
 export interface PersistedLoginAuditEvent {
@@ -359,6 +360,7 @@ export class LoginAuditRepository implements OnModuleDestroy {
     }
 
     return mysql.createPool({
+      ...mysqlServerKey("IDENTITY_DB"),
       host: identityDb.host,
       port: identityDb.port,
       database: identityDb.name,
