@@ -286,9 +286,16 @@ async function unclaimedOfficialScan(connection: PoolConnection, unionHash: stri
     return matches.length > 0;
   };
   // Hash each column independently: the legacy tables may use different collations.
-  if (await exists("SELECT 1 FROM wechat WHERE id <> ? AND SHA2(LOWER(TRIM(openid)),256) = ?", [row.id, row.open_hash]) ||
-      await exists("SELECT 1 FROM wx WHERE user_id IS NOT NULL AND SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash]) ||
-      await exists("SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash])) return false;
+  if (await exists("SELECT 1 FROM wechat WHERE id <> ? AND SHA2(LOWER(TRIM(openid)),256) = ?", [row.id, row.open_hash])) return false;
+  // The guard replaces historical scans. An empty result is authoritative.
+  // Only a deployment that has not installed it yet may consult the old table.
+  try {
+    if (await exists("SELECT 1 FROM wechat_dev_owner_guard WHERE open_hash = ?", [row.open_hash])) return false;
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ER_NO_SUCH_TABLE")) throw error;
+    if (await exists("SELECT 1 FROM wx WHERE user_id IS NOT NULL AND SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash])) return false;
+  }
+  if (await exists("SELECT 1 FROM user WHERE SHA2(LOWER(TRIM(wx_openid)),256) = ?", [row.open_hash])) return false;
   try {
     return !await exists(
       "SELECT 1 FROM auth_identities WHERE SHA2(LOWER(TRIM(openid)),256) = ? OR SHA2(LOWER(TRIM(unionid)),256) = ?",

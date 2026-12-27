@@ -59,6 +59,23 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("trial regist
       const next = { ...input, username: "second", subjectHash: digest("second"),
         unionHash: digest(second.toLowerCase()), unionExactHash: digest(second) };
       await db.execute("INSERT INTO wechat VALUES (2,'Other-Mixed',?,NULL)", [second]);
+      // Use archived rows only as fixtures: the guard must continue to deny
+      // claimed identities with no dependency on the old table name.
+      await db.query("CREATE TEMPORARY TABLE wechat_dev_owner_guard (user_id INT, exact_open_hash CHAR(64), " +
+        "open_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, INDEX (open_hash)) ENGINE=InnoDB");
+      await db.execute("INSERT INTO wechat_dev_owner_guard VALUES (8,?,?)",
+        [digest("OTHER-mixed"),digest("other-mixed")]);
+      await expect(registration.registerMiniDev(next)).rejects.toMatchObject({ status: 409 });
+      await db.query("ALTER TABLE wx RENAME TO archived_wx_fixture");
+      await expect(registration.registerMiniDev(next)).rejects.toMatchObject({ status: 409 });
+      await db.query("ALTER TABLE wechat_dev_owner_guard RENAME TO offline_guard_fixture");
+      await expect(registration.registerMiniDev(next)).rejects.toMatchObject({ status: 503 });
+      await db.query("ALTER TABLE offline_guard_fixture RENAME TO wechat_dev_owner_guard");
+      expect((await db.query("SELECT user_id FROM wechat_mini_dev_binding"))[0]).toEqual([{ user_id: user.id }]);
+      await db.execute("UPDATE wechat_dev_owner_guard SET open_hash=?, exact_open_hash=?", [digest("unrelated"),digest("unrelated")]);
+      await db.query("UPDATE user SET wx_openid='other-mixed' WHERE username='old'");
+      await expect(registration.registerMiniDev(next)).rejects.toMatchObject({ status: 409 });
+      await db.query("UPDATE user SET wx_openid=NULL");
       await db.query("CREATE TEMPORARY TABLE auth_identities (openid VARCHAR(128), unionid VARCHAR(128))");
       await db.execute("INSERT INTO auth_identities VALUES ('other',?)", [second.toUpperCase()]);
       await expect(registration.registerMiniDev(next)).rejects.toMatchObject({ status: 409 });

@@ -157,6 +157,8 @@ describe("internal mini program development registration", () => {
     await expect(registration.registerMiniDev(exact, secret)).resolves.toEqual({ success: true, uid: 41, token });
     const checks = conn.execute.mock.calls.slice(1, 6);
     expect(checks.every(([sql]) => sql.endsWith("FOR UPDATE"))).toBe(true);
+    expect(checks[2][0]).toBe("SELECT 1 FROM wechat_dev_owner_guard WHERE open_hash = ? LIMIT 1 FOR UPDATE");
+    expect(conn.execute.mock.calls.some(([sql]) => sql.includes("FROM wx WHERE"))).toBe(false);
     expect(checks.map(([, parameters]) => parameters)).toEqual([
       [exact.unionHash], [scan.id, scan.open_hash], [scan.open_hash], [scan.open_hash], [scan.open_hash, exact.unionHash]
     ]);
@@ -178,19 +180,40 @@ describe("internal mini program development registration", () => {
     expect(issuer.issueRegisteredUser).not.toHaveBeenCalled();
   });
 
+  it("locks the old ownership check only while the development guard is absent", async () => {
+    const { registration, conn } = fixture();
+    const execute = conn.execute.getMockImplementation()!;
+    conn.execute.mockImplementation(async (sql, params) => {
+      if (sql.includes("AS exact_hash")) return [[scan]];
+      if (sql.includes("FROM wechat_dev_owner_guard")) throw Object.assign(new Error(), { code: "ER_NO_SUCH_TABLE" });
+      return execute(sql, params);
+    });
+    await expect(registration.registerMiniDev(exact, secret)).resolves.toEqual({ success: true, uid: 41, token });
+    expect(conn.execute).toHaveBeenCalledWith(
+      "SELECT 1 FROM wx WHERE user_id IS NOT NULL AND SHA2(LOWER(TRIM(wx_openid)),256) = ? LIMIT 1 FOR UPDATE", [scan.open_hash]);
+    expect(conn.commit).toHaveBeenCalledOnce();
+  });
+
   it.each([
     ["FROM wechat WHERE id", "", 409], ["FROM wx WHERE", "", 409], ["FROM user WHERE", "", 409],
+    ["FROM wechat_dev_owner_guard", "", 409], ["FROM wechat_dev_owner_guard", "ER_TABLEACCESS_DENIED_ERROR", 503],
+    ["FROM wechat_dev_owner_guard", "ER_BAD_FIELD_ERROR", 503], ["FROM wechat_dev_owner_guard", "ER_LOCK_WAIT_TIMEOUT", 503],
+    ["FROM wx WHERE", "ER_TABLEACCESS_DENIED_ERROR", 503],
     ["FROM auth_identities", "", 409], ["FROM wx WHERE", "ER_NO_SUCH_TABLE", 503],
     ["FROM auth_identities", "ER_TABLEACCESS_DENIED_ERROR", 503], ["FROM auth_identities", "ER_BAD_FIELD_ERROR", 503]
   ] as const)("fails closed on %s lookup (error=%s)", async (target, code, status) => {
     const { registration, conn, issuer } = fixture();
     conn.execute.mockImplementation(async sql => {
       if (sql.includes("AS exact_hash")) return [[scan]];
+      if (target === "FROM wx WHERE" && sql.includes("FROM wechat_dev_owner_guard")) {
+        throw Object.assign(new Error(), { code: "ER_NO_SUCH_TABLE" });
+      }
       if (!sql.includes(target)) return [[]];
       if (code) throw Object.assign(new Error("private"), { code });
       return [[{ id: 7 }]];
     });
     await expect(registration.registerMiniDev(exact, secret)).rejects.toMatchObject({ status });
+    expect(conn.execute.mock.calls.some(([sql]) => sql.includes("FROM wx WHERE"))).toBe(target === "FROM wx WHERE");
     expect(conn.rollback).toHaveBeenCalledOnce();
     expect(conn.execute.mock.calls.some(([sql]) => sql.includes("INSERT INTO user"))).toBe(false);
     expect(issuer.issueRegisteredUser).not.toHaveBeenCalled();
