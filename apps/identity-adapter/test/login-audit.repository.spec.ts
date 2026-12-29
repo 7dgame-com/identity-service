@@ -58,3 +58,48 @@ it.each(["accounts", "access"])("uses the provisioned audit tables without schem
     await repository.onModuleDestroy();
   }
 });
+
+function legacyAuditFixture(failure: Error, installedByPeer: boolean) {
+  vi.stubEnv("IDENTITY_DB_HOST", "test-only");
+  vi.stubEnv("IDENTITY_DB_USER", "test-user");
+  vi.stubEnv("IDENTITY_SHARED_WRITE_PHASE", "off");
+  let present = false;
+  const inspect = () => [present ? [{ COLUMN_NAME: "ip_address" }] : []];
+  const execute = vi.fn(async (sql: string) => sql.includes("information_schema") ? inspect() : [[]]);
+  const query = vi.fn(async (sql: string) => {
+    if (sql.includes("information_schema")) return inspect();
+    if (sql.startsWith("ALTER TABLE")) {
+      present = installedByPeer;
+      throw failure;
+    }
+    return [[]];
+  });
+  vi.spyOn(mysql, "createPool").mockReturnValue({ query, execute, end: vi.fn() } as unknown as ReturnType<typeof mysql.createPool>);
+  const repository = new LoginAuditRepository();
+  return { repository, query, execute, install: () => { present = true; } };
+}
+
+it("continues initialization when another instance adds the audit column first", async () => {
+  const duplicate = Object.assign(new Error("duplicate column"), { code: "ER_DUP_FIELDNAME" });
+  const { repository, query } = legacyAuditFixture(duplicate, true);
+  try {
+    await expect(repository.getUserAudit(42)).resolves.toEqual({ stats: null, recentEvents: [] });
+    expect(query.mock.calls.filter(([sql]) => sql.startsWith("ALTER TABLE"))).toHaveLength(1);
+    expect(query.mock.calls.some(([sql]) => sql.includes("CREATE TABLE IF NOT EXISTS user_login_stats"))).toBe(true);
+  } finally { await repository.onModuleDestroy(); }
+});
+
+it.each(["ER_DUP_FIELDNAME", "ER_TABLEACCESS_DENIED_ERROR"])(
+  "propagates %s if the upgrade failed and permits a later request after repair",
+  async code => {
+    const failure = Object.assign(new Error("column unavailable"), { code });
+    const { repository, query, execute, install } = legacyAuditFixture(failure, false);
+    try {
+      await expect(repository.getUserAudit(42)).rejects.toBe(failure);
+      expect(execute.mock.calls.some(([sql]) => sql.includes("user_login_stats"))).toBe(false);
+      install();
+      await expect(repository.getUserAudit(42)).resolves.toEqual({ stats: null, recentEvents: [] });
+      expect(query.mock.calls.filter(([sql]) => sql.startsWith("ALTER TABLE"))).toHaveLength(1);
+    } finally { await repository.onModuleDestroy(); }
+  }
+);

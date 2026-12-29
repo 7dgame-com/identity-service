@@ -319,8 +319,8 @@ function repositoryFixture() {
   const pool = {
     execute: vi.fn(async (_sql: string, _params?: unknown[]) => [{ affectedRows: 1 }, []]),
     query: vi.fn(async (sql: string, params?: unknown[]): Promise<unknown[]> => {
-      if (sql.includes("information_schema")) return [columns.has(String(params?.[0])) ? [{ COLUMN_NAME: params?.[0] }] : [], []];
-      if (sql.startsWith("ALTER TABLE")) columns.add(sql.includes("auth_method") ? "auth_method" : "device_sn_id");
+      if (sql.includes("information_schema")) return [columns.has(String(params?.[1])) ? [{ COLUMN_NAME: params?.[1] }] : [], []];
+      if (sql.startsWith("ALTER TABLE")) columns.add(String(params?.[1]));
       return [[], []];
     }), getConnection: vi.fn(async () => connection)
   };

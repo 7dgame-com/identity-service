@@ -5,6 +5,7 @@ import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
 import { withMysqlTransaction } from "./mysql-transaction.js";
 import { schemaInitializer } from "./schema-initializer.js";
+import { ensureMysqlColumn } from "./mysql-schema.js";
 import type { OrganizationLoginEvent, OrganizationLoginEventQuery } from "./organization-login-events.js";
 
 export interface PersistedLoginAuditEvent {
@@ -300,7 +301,7 @@ export class LoginAuditRepository implements OnModuleDestroy {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    await this.ensureColumn("auth_login_events", "ip_address", "VARCHAR(45) NULL AFTER occurred_at");
+    await ensureMysqlColumn(pool, "auth_login_events", "ip_address", "VARCHAR(45) NULL AFTER occurred_at");
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS user_login_stats (
@@ -318,22 +319,6 @@ export class LoginAuditRepository implements OnModuleDestroy {
         KEY idx_user_login_stats_username (username)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
-  }
-
-  private async ensureColumn(tableName: string, columnName: string, definition: string): Promise<void> {
-    const pool = this.requirePool();
-    const [rows] = await pool.execute<RowDataPacket[]>(
-      `SELECT 1
-         FROM information_schema.columns
-        WHERE table_schema = DATABASE()
-          AND table_name = ?
-          AND column_name = ?
-        LIMIT 1`,
-      [tableName, columnName]
-    );
-    if (rows.length === 0) {
-      await pool.query(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
-    }
   }
 
   private requirePool(): Pool {

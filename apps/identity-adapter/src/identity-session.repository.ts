@@ -1,4 +1,5 @@
 import { schemaInitializer } from "./schema-initializer.js";
+import { ensureMysqlColumn } from "./mysql-schema.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
@@ -234,15 +235,8 @@ export class IdentitySessionRepository implements OnModuleDestroy {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
     // CREATE TABLE IF NOT EXISTS does not upgrade installations created before device SN.
-    for (const [name, definition] of [["auth_method", "VARCHAR(32) NULL"], ["device_sn_id", "INT NULL"]]) {
-      const [columns] = await pool.query<RowDataPacket[]>(
-        "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'identity_refresh_sessions' AND COLUMN_NAME = ?", [name]
-      );
-      if (!columns.length) {
-        try { await pool.query(`ALTER TABLE identity_refresh_sessions ADD COLUMN ${name} ${definition}`); }
-        catch (error) { if ((error as { code?: string }).code !== "ER_DUP_FIELDNAME") throw error; }
-      }
-    }
+    await ensureMysqlColumn(pool, "identity_refresh_sessions", "auth_method", "VARCHAR(32) NULL");
+    await ensureMysqlColumn(pool, "identity_refresh_sessions", "device_sn_id", "INT NULL");
   }
 
   private requirePool(): Pool {
