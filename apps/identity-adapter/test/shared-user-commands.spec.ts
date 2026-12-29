@@ -1,6 +1,7 @@
 import type { PoolConnection } from "mysql2/promise";
 import { describe, expect, it, vi } from "vitest";
 import { authorizeSharedPermission, executeSharedCommand } from "../src/shared-user-commands.js";
+import { sharedInvitation } from "../src/shared-user-invitations.js";
 
 const plugin = "v1/plugin-user/change-role";
 const business = "user-management.change-role";
@@ -75,5 +76,116 @@ describe("plugin role request validation", () => {
     const result = await executeSharedCommand(conn, { actorId: 9, action: plugin, body, params: {}, device: false });
     expect(result).toMatchObject({ status, body: { code } });
     expect(query).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("shared invitation authorization", () => {
+  it.each(["create", "delete"])("requires a named grant to %s invitations even with a route wildcard", async operation => {
+    const action = "v1/plugin-user/" + operation + "-invitation";
+    const query = vi.fn().mockResolvedValueOnce([[{ id: 9, status: 10 }]]).mockResolvedValueOnce([[grant("/*")]]);
+    const result = await sharedInvitation({ query } as unknown as PoolConnection, undefined, action, 9, {}, false);
+    expect(result).toEqual({ status: 403, body: { code: 2003, message: "没有权限执行此操作" } });
+    expect(query.mock.calls[1][1][0]).toEqual([
+      "@restful/" + action, "@restful/v1/plugin-user/*", "@restful/v1/*", "@restful/*", "/*",
+      "user-management.manage-invitations"
+    ]);
+  });
+
+  it.each([
+    ["v1/plugin-user/create-invitation", true],
+    ["v1/plugin-user/update-user", false],
+    ["v1/plugin-user/unknown", false]
+  ] as const)("rejects unsupported invitation commands after the actor lock for %s", async (action, device) => {
+    const query = vi.fn().mockResolvedValueOnce([[{ id: 9, status: 10 }]]);
+    const result = await sharedInvitation({ query } as unknown as PoolConnection, undefined, action, 9, {}, device);
+    expect(result.status).toBe(403);
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("shared command authorization and locking order", () => {
+  const actorId = 9;
+  const id = 21;
+  const organization_id = 6;
+  const roles = (...names: string[]) => names.map(name => ({ name }));
+  const stale = { status: 409, body: { code: 4090, message: "账号权限或组织已变更，请刷新后重试" } };
+
+  function fixture(action: string, actorRole: string, ...grants: string[]) {
+    const query = vi.fn()
+      .mockResolvedValueOnce([[{ id: actorId, status: 10 }]])
+      .mockResolvedValueOnce([roles(actorRole)])
+      .mockResolvedValueOnce([[grant("/*"), ...grants.map(grant)]]);
+    const run = (body: Record<string, unknown>, params = {}) =>
+      executeSharedCommand({ query } as unknown as PoolConnection, { actorId, action, body, params, device: false });
+    return { query, run };
+  }
+
+  it.each([
+    ["root", "admin", { scope: "school" }, 403, 2006, "root 用户角色不可修改"],
+    ["admin", "manager", { scope: "school" }, 403, 2004, "不能修改比自己角色级别高的用户"],
+    ["user", "manager", { scope: "school" }, 400, 4001, "全局角色不支持组织范围授权"],
+    ["user", "manager", {}, 403, 2005, "不能赋予高于自己角色级别的角色"],
+    ["user", "admin", {}, 409, 4090, stale.body.message]
+  ] as const)("checks target %s before scope, grant level and stale roles for %s", async (target, actor, extra, status, code, message) => {
+    const { query, run } = fixture(plugin, actor, business);
+    query.mockResolvedValueOnce([[{ id }]]).mockResolvedValueOnce([roles(target)]);
+    expect(await run({ id, role: "admin", expected_roles: [], ...extra })).toEqual({ status, body: { code, message } });
+    expect(query.mock.calls.map(([sql, values]) => [sql.trim(), values])).toEqual([
+      [expect.stringMatching(/FROM user WHERE id=\? FOR UPDATE$/), [actorId]],
+      [expect.stringMatching(/FROM auth_assignment .*\s*WHERE a.user_id=\? LOCK IN SHARE MODE$/), [String(actorId)]],
+      [expect.stringMatching(/^WITH RECURSIVE .*LOCK IN SHARE MODE$/s), [
+        [path, "@restful/v1/plugin-user/*", "@restful/v1/*", "@restful/*", "/*", business], actorId, String(actorId)
+      ]],
+      [expect.stringMatching(/FROM user WHERE id=\? FOR UPDATE$/), [id]],
+      [expect.stringMatching(/FROM auth_assignment .*\s*WHERE a.user_id=\? LOCK IN SHARE MODE$/), [String(id)]]
+    ]);
+  });
+
+  it("uses path ids for legacy updates and blocks self-edits before reading target roles", async () => {
+    const { query, run } = fixture("v1/person/update", "admin");
+    query.mockResolvedValueOnce([[{ id: actorId }]]);
+    expect(await run({ id }, { id: String(actorId) })).toEqual({
+      status: 400, body: { name: "Bad Request", message: "不能修改自己", code: 0, status: 400 }
+    });
+    expect(query).toHaveBeenCalledTimes(4);
+    expect(query.mock.calls[3][1]).toEqual([actorId]);
+  });
+
+  it("keeps legacy administrator assignment restrictions ahead of global scope and stale checks", async () => {
+    const { query, run } = fixture("v1/person/auth", "admin");
+    query.mockResolvedValueOnce([[{ id }]]).mockResolvedValueOnce([roles("user")]);
+    expect(await run({ id, auth: "admin", scope: "school", expected_roles: [] })).toEqual({
+      status: 400, body: { name: "Bad Request", message: "权限不足", code: 0, status: 400 }
+    });
+    expect(query).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["root", "admin"])("denies binding a %s before locking memberships", async target => {
+    const { query, run } = fixture("v1/organization/bind-user", "manager", "organization.bind-user");
+    query.mockResolvedValueOnce([[{ id }]]).mockResolvedValueOnce([[{ id: organization_id }]]).mockResolvedValueOnce([roles(target)]);
+    expect(await run({ user_id: id, organization_id, expected_organization_ids: [] })).toEqual({
+      status: 403, body: { code: 2003, message: "没有权限执行此操作" }
+    });
+    expect(query.mock.calls.slice(3)).toEqual([
+      [expect.stringContaining("FROM user WHERE id=? FOR UPDATE"), [id]],
+      [expect.stringContaining("FROM organization WHERE id=? LOCK IN SHARE MODE"), [organization_id]],
+      [expect.stringContaining("WHERE a.user_id=? LOCK IN SHARE MODE"), [String(id)]]
+    ]);
+  });
+
+  it("checks stale membership under lock before deleting an organization link", async () => {
+    const { query, run } = fixture("v1/organization/unbind-user", "admin", "organization.bind-user");
+    query.mockResolvedValueOnce([[{ id }]]).mockResolvedValueOnce([roles("user")]).mockResolvedValueOnce([[{ organization_id }]]);
+    expect(await run({ user_id: id, organization_id, expected_organization_ids: [] })).toEqual(stale);
+    expect(query).toHaveBeenCalledTimes(6);
+    expect(query.mock.calls[5]).toEqual([expect.stringContaining("ORDER BY organization_id FOR UPDATE"), [id]]);
+  });
+
+  it("treats unbinding an absent user as a successful no-op", async () => {
+    const { query, run } = fixture("v1/organization/unbind-user", "admin", "organization.bind-user");
+    query.mockResolvedValueOnce([[]]);
+    const data = { user_id: id, organization_id };
+    expect(await run(data)).toEqual({ status: 200, body: { code: 0, message: "ok", data } });
+    expect(query).toHaveBeenCalledTimes(4);
   });
 });

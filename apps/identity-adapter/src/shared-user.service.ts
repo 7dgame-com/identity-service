@@ -12,24 +12,9 @@ import { JwtIssuerService } from "./jwt-issuer.service.js";
 import { LegacySessionRevocationService } from "./legacy-session-revocation.service.js";
 import { finishRevocation } from "./shared-session-revocation.js";
 import { authorizeSharedPermission, executeSharedCommand } from "./shared-user-commands.js";
+import { ownsSharedAction, sharedAction, sharedReadPermissions } from "./shared-user-actions.js";
 import { sharedInvitation } from "./shared-user-invitations.js";
 
-const invitations = new Set(["v1/plugin-user/create-invitation", "v1/plugin-user/delete-invitation"]);
-const accounts = new Set([
-  "v1/user/update", "v1/person/update", "v1/person/delete", "v1/plugin-campus/password",
-  "v1/plugin-user/create-user", "v1/plugin-user/batch-create-users", "v1/plugin-user/update-user",
-  "v1/plugin-user/delete-user", "v1/auth/touch", ...invitations
-]);
-const access = new Set([
-  "v1/plugin-user/change-role", "v1/person/auth", "v1/organization/create",
-  "v1/organization/update", "v1/organization/bind-user", "v1/organization/unbind-user"
-]);
-const readPermissions = new Map([
-  ["v1/plugin-user/users", ["user-management.list-users", "user-management.view-user"]],
-  ["v1/plugin-user/invitations", ["user-management.manage-invitations"]],
-  ["v1/plugin-user/invitation-records", ["user-management.manage-invitations"]],
-  ["v1/organization/list", ["organization.list"]]
-]);
 type Dict = Record<string, unknown>;
 export type SharedRequest = { headers: Record<string, string | string[] | undefined>; body?: unknown };
 export type SharedResponse = { status(code: number): unknown; setHeader(key: string, value: string): unknown };
@@ -61,7 +46,7 @@ export class SharedUserService implements OnModuleDestroy {
   async onModuleDestroy() { await this.pool?.end(); }
 
   owns(action: string) {
-    return this.phase !== "off" && (accounts.has(action) || (this.phase === "access" && access.has(action)));
+    return ownsSharedAction(this.phase, action);
   }
 
   private async transaction<T extends { status: number }>(run: (conn: PoolConnection) => Promise<T>) {
@@ -126,7 +111,7 @@ export class SharedUserService implements OnModuleDestroy {
 
   async checkInternal(request: SharedRequest) {
     const { action, permission } = this.internal(request);
-    if (this.phase !== "access" || typeof permission !== "string" || !readPermissions.get(action)?.includes(permission)) {
+    if (this.phase !== "access" || typeof permission !== "string" || !sharedReadPermissions(action).includes(permission)) {
       throw new NotFoundException();
     }
     const { actorId } = this.actor(request);
@@ -139,7 +124,7 @@ export class SharedUserService implements OnModuleDestroy {
     if (!object(body) || !object(params) || Object.values(params).some(value => typeof value !== "string")) {
       throw new BadRequestException();
     }
-    const touch = action === "v1/auth/touch";
+    const touch = sharedAction(action)?.kind === "touch";
     if (touch && (!Number.isSafeInteger(body.id) || Number(body.id) <= 0 || request.headers.authorization)) {
       throw new BadRequestException();
     }
@@ -148,7 +133,8 @@ export class SharedUserService implements OnModuleDestroy {
   }
 
   async direct(request: SharedRequest, response: SharedResponse, action: string) {
-    if (!this.owns(action) || action === "v1/auth/touch" || action === "v1/plugin-campus/password") throw new NotFoundException();
+    const kind = sharedAction(action)?.kind;
+    if (!this.owns(action) || kind === "touch" || kind === "campusPassword") throw new NotFoundException();
     const actor = this.actor(request);
     if (!object(request.body)) throw new BadRequestException();
     return this.run(request, response, { ...actor, action, body: request.body, params: {} });
@@ -179,7 +165,7 @@ export class SharedUserService implements OnModuleDestroy {
         });
       }
       const result = await this.transaction<Awaited<ReturnType<typeof executeSharedCommand>>>(async conn => {
-        const outcome = invitations.has(action)
+        const outcome = sharedAction(action)?.kind === "invitation"
           ? await sharedInvitation(conn, this.config.invitationDiagnostics.redisUrl, action, actorId, body, device)
           : await executeSharedCommand(conn, command);
         if ("revokeUserIds" in outcome && outcome.revokeUserIds?.length) {

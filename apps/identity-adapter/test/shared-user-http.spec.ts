@@ -10,6 +10,7 @@ import { IdentitySessionRepository } from "../src/identity-session.repository.js
 import { LegacySessionRevocationService } from "../src/legacy-session-revocation.service.js";
 import { JwtIssuerService } from "../src/jwt-issuer.service.js";
 import { RedisClient } from "../src/invitation-redis.reader.js";
+import { SharedUserService } from "../src/shared-user.service.js";
 import * as commands from "../src/shared-user-commands.js";
 
 const path = "/internal/shared-user/execute";
@@ -79,6 +80,25 @@ describe("shared user ingress", () => {
     expect(ledger.reserveShared).not.toHaveBeenCalled();
   });
 
+  it.each(["off", "accounts", "access"] as const)("owns only the intended writes during %s", async phase => {
+    await start(phase);
+    const service = app.get(SharedUserService);
+    const accounts = [
+      "auth/touch", "user/update", "plugin-campus/password", "person/update", "person/delete",
+      "plugin-user/create-user", "plugin-user/batch-create-users", "plugin-user/update-user",
+      "plugin-user/delete-user", "plugin-user/create-invitation", "plugin-user/delete-invitation"
+    ];
+    const access = [
+      "person/auth", "plugin-user/change-role", "organization/create", "organization/update",
+      "organization/bind-user", "organization/unbind-user"
+    ];
+    for (const route of accounts) expect(service.owns("v1/" + route), route).toBe(phase !== "off");
+    for (const route of access) expect(service.owns("v1/" + route), route).toBe(phase === "access");
+    for (const route of ["v1/person/create", "v1/organization/delete", "v1/plugin-user/register", "constructor"]) {
+      expect(service.owns(route), route).toBe(false);
+    }
+  });
+
   it("requires service authentication as well as the user's token and a resolved action", async () => {
     const api = await start("accounts");
     await api.post(path).set("Authorization", token).send(envelope).expect(401);
@@ -128,6 +148,18 @@ describe("shared user ingress", () => {
     await api.post(url).set(internal).send({ ...item, permission: "organization.list" }).expect(404);
     await api.post(url).set(internal).send({ ...item, actorId: 1 }).expect(200, { allowed: false });
     expect(auth).toHaveBeenCalledWith(conn, 7, item.action, item.permission);
+  });
+
+  it.each(["create", "delete"])("dispatches authorized invitation %s writes to the correct Redis command", async operation => {
+    const api = await start("accounts");
+    const action = "v1/plugin-user/" + operation + "-invitation";
+    const queryRows = ["/*", "user-management.manage-invitations"].map(name => ({ name, item_name: name }));
+    conn.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([[{ id: 7, status: 10 }]]).mockResolvedValueOnce([queryRows]);
+    vi.mocked(RedisClient.prototype.command).mockImplementation(async op => op === "DEL" || op === "EVAL" ? 1 : null);
+    await api.post(path).set(internal).send({ action, body: { quota: 1, code: "test" } }).expect(200);
+    expect(vi.mocked(RedisClient.prototype.command).mock.calls.at(-1)?.[0]).toBe(operation === "create" ? "EVAL" : "DEL");
+    expect(commands.executeSharedCommand).not.toHaveBeenCalled();
+    expect(conn.commit).toHaveBeenCalledTimes(1);
   });
 
   it("rolls back denied commands and leaves an uncertain commit pending", async () => {

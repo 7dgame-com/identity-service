@@ -1,4 +1,6 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import { hasSharedGrant, permissionCheck, type PermissionEdge } from "./shared-user-rbac.js";
+export { highestLevel, roleLevels } from "./shared-user-role-policy.js";
 
 export interface SharedUserRow extends RowDataPacket {
   id: number;
@@ -40,34 +42,13 @@ export async function hasExistingAccountData(conn: PoolConnection, id: number): 
     await exists("SELECT 1 FROM user_info WHERE user_id=? LIMIT 1 FOR UPDATE", id);
 }
 
-export const roleLevels = new Map([["user", 1], ["manager", 2], ["admin", 3], ["root", 4]]);
-export const highestLevel = (roles: string[]) => roles.reduce((n, role) => Math.max(n, roleLevels.get(role) ?? 0), 0);
-
-function routeCandidates(route: string): string[] {
-  const path = "@restful/" + route;
-  const names = [path];
-  for (let pos = path.lastIndexOf("/"); pos > 0; pos = path.lastIndexOf("/", pos - 1)) {
-    names.push(path.slice(0, pos) + "/*");
-  }
-  return [...names, "/*"];
-}
-
-function personRule(value: unknown): boolean {
-  const data = Buffer.isBuffer(value) ? value.toString("utf8") : value;
-  if (typeof data !== "string" || !data.endsWith("}")) return false;
-  const header = /^O:(\d+):"([^"]+)":\d+:\{/.exec(data);
-  return !!header && header[2] === "api\\modules\\v1\\components\\PersonRule" && Number(header[1]) === Buffer.byteLength(header[2]);
-}
-
-// A route wildcard grants no named business permissions. Traverse each path
-// including intermediate rules. Object rules outside this command domain deny.
 export async function authorizeSharedPermission(
   conn: PoolConnection, actorId: number, route: string, namedPermission?: string
 ): Promise<boolean> {
-  if (!Number.isSafeInteger(actorId) || actorId <= 0 || !/^v1\/[a-z0-9-]+\/[a-z0-9-]+$/.test(route)) return false;
-  if (namedPermission !== undefined && !/^(user-management|organization)\.[a-z0-9-]+$/.test(namedPermission)) return false;
-  const paths = routeCandidates(route);
-  const [rows] = await conn.query<RowDataPacket[]>(
+  const check = permissionCheck(actorId, route, namedPermission);
+  if (!check) return false;
+  const { paths } = check;
+  const [rows] = await conn.query<(RowDataPacket & PermissionEdge)[]>(
     `WITH RECURSIVE ancestors(name) AS (
        SELECT name FROM auth_item WHERE name IN (?)
        UNION DISTINCT SELECT c.parent FROM auth_item_child c JOIN ancestors r ON c.child=r.name
@@ -81,31 +62,5 @@ export async function authorizeSharedPermission(
        LOCK IN SHARE MODE`,
     [namedPermission ? [...paths, namedPermission] : paths, actorId, String(actorId)]
   );
-  type Node = { assigned: boolean; rule: "person" | "unknown" | null; parents: string[] };
-  const nodes = new Map<string, Node>();
-  for (const row of rows) {
-    const node: Node = nodes.get(row.name) ?? {
-      assigned: !!row.item_name,
-      rule: row.rule_name == null ? null : personRule(row.rule_data) ? "person" : "unknown",
-      parents: []
-    };
-    if (row.parent) node.parents.push(row.parent);
-    nodes.set(row.name, node);
-  }
-  let deniedByPersonRule = false;
-  function granted(name: string, seen: Set<string>): boolean {
-    const node = nodes.get(name);
-    if (!node || seen.has(name) || node.rule === "unknown") return false;
-    seen.add(name);
-    // PersonRule only accepts POST by a privileged actor. Other methods
-    // abort the original mdm check before a broader wildcard can grant it.
-    if (node.rule === "person" && (route !== "v1/person/create" ||
-        !["root", "admin", "manager"].some(role => nodes.get(role)?.assigned))) {
-      deniedByPersonRule = true;
-      return false;
-    }
-    return node.assigned || node.parents.some(parent => granted(parent, seen));
-  }
-  const routesOk = paths.some(name => granted(name, new Set()));
-  return routesOk && (!namedPermission || granted(namedPermission, new Set())) && !deniedByPersonRule;
+  return hasSharedGrant(check, rows);
 }

@@ -4,8 +4,10 @@ import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/prom
 import { hashLegacyPassword } from "./legacy-password.js";
 import { validatePasswordPolicy, type PasswordPolicyContext } from "./password-policy.js";
 import {
-  authorizeSharedPermission, directRoles, hasExistingAccountData, highestLevel, lockUser, roleLevels, type SharedUserRow
+  authorizeSharedPermission, directRoles, hasExistingAccountData, lockUser, type SharedUserRow
 } from "./shared-user-permissions.js";
+import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
+import { assignedRoles, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 
 export { authorizeSharedPermission };
 
@@ -146,17 +148,9 @@ async function replaceMembership(conn: PoolConnection, id: number, ids: number[]
   }
 }
 
-function sameRoles(roles: string[], expected: unknown) {
-  if (expected === undefined) return true;
-  if (!Array.isArray(expected) || expected.some(role => typeof role !== "string")) return false;
-  const normalize = (values: string[]) => [...new Set(values.filter(role => roleLevels.has(role)))].sort().join(",");
-  return normalize(roles) === normalize(expected);
-}
-
-const assigned = (role: string) => role === "user" ? ["user"] : ["user", role];
 async function grantRoles(conn: PoolConnection, id: number, role: string, current: string[]) {
   let count = 0;
-  for (const item of assigned(role)) {
+  for (const item of assignedRoles(role)) {
     if (current.includes(item)) continue;
     const result = await write(conn,
       "INSERT INTO auth_assignment(item_name,user_id,created_at) SELECT name,?,? FROM auth_item WHERE name=? AND type=1",
@@ -268,18 +262,17 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
 async function assignRole(ctx: Context, target: SharedUserRow, roles: string[], legacy: boolean): Promise<Result> {
   const { conn, body } = ctx;
   const role = str(legacy ? body.auth : body.role);
-  if (legacy && ctx.roles.includes("admin") && ["root", "admin"].includes(role)) return httpError(400, "权限不足");
-  if (legacy && (!roleLevels.has(role) || role === "root")) return httpError(400, "无效的权限");
-  if (["organization_id", "organization_ids", "organizationId", "organizationIds", "campus_id", "campusId",
-    "scope", "scope_id", "scopeId", "scope_type", "scopeType"].some(key => Object.hasOwn(body, key))) {
-    return invalid("全局角色不支持组织范围授权");
+  switch (roleChangeRestriction(ctx.roles, roles, { legacy, role, body })) {
+    case "legacy": return httpError(400, "权限不足");
+    case "invalid": return httpError(400, "无效的权限");
+    case "scoped": return invalid("全局角色不支持组织范围授权");
+    case "higher": return failure(403, 2005, "不能赋予高于自己角色级别的角色");
+    case "stale": return stale();
   }
-  if (roleLevels.get(role)! > highestLevel(ctx.roles)) return failure(403, 2005, "不能赋予高于自己角色级别的角色");
-  if (!sameRoles(roles, body.expected_roles)) return stale();
   const { id, username, email, status, created_at, updated_at } = target;
   await write(conn, "DELETE FROM auth_assignment WHERE user_id=? AND item_name IN ('manager','admin') AND item_name<>?", String(id), role);
   const count = await grantRoles(conn, id, role, roles);
-  if (!legacy) return success({ code: 0, data: { id, username, email, status, created_at, updated_at, roles: assigned(role) } });
+  if (!legacy) return success({ code: 0, data: { id, username, email, status, created_at, updated_at, roles: assignedRoles(role) } });
   const items = await rows(conn,
     `SELECT i.name,i.type,a.user_id FROM auth_item i LEFT JOIN auth_assignment a ON a.item_name=i.name AND a.user_id=?
       WHERE i.name NOT LIKE '/%' ORDER BY i.name`, String(id));
@@ -290,13 +283,13 @@ async function assignRole(ctx: Context, target: SharedUserRow, roles: string[], 
   return success({ available: group(false), assigned: group(true), success: count });
 }
 
-async function modifyTarget(ctx: Context): Promise<Result> {
-  const { action, params, actorId, conn, body } = ctx;
-  const legacy = action.startsWith("v1/person/");
-  const deleting = action.endsWith("/delete") || action.endsWith("/delete-user");
-  const assigning = action.endsWith("/auth") || action.endsWith("/change-role");
+async function modifyTarget(ctx: Context, action: TargetAction): Promise<Result> {
+  const { params, actorId, conn, body } = ctx;
+  const legacy = action.kind === "person";
+  const deleting = action.operation === "delete";
+  const assigning = action.operation === "assign";
   if (legacy && highestLevel(ctx.roles) < 3) return httpError(403, "权限不足");
-  if (action === "v1/person/create") return httpError(403, "旧版人员创建已停用");
+  if (action.operation === "create") return httpError(403, "旧版人员创建已停用");
   // Plugin clients expect invalid role errors before target lookup, after authorization.
   if (assigning && !legacy) {
     const role = str(body.role);
@@ -312,15 +305,14 @@ async function modifyTarget(ctx: Context): Promise<Result> {
     return legacy ? httpError(400, deleting ? "不能删除自己" : "不能修改自己") : failure(403, 2007, "不能删除当前登录用户");
   }
   const roles = await directRoles(conn, id);
-  if (roles.includes("root")) {
+  const restriction = targetRestriction(ctx.roles, roles, action);
+  if (restriction === "root") {
     if (legacy) return httpError(400, deleting ? "root用户不可删除" : "root用户不可修改");
     return failure(403, 2006, assigning ? "root 用户角色不可修改" : "root 用户不可修改或删除");
   }
-  if (highestLevel(roles) > highestLevel(ctx.roles)) return failure(403, 2004, "不能修改比自己角色级别高的用户");
+  if (restriction === "higher") return failure(403, 2004, "不能修改比自己角色级别高的用户");
+  if (restriction === "legacy") return httpError(400, "权限不足");
   if (assigning) return assignRole(ctx, target, roles, legacy);
-  if (legacy && !ctx.roles.includes("root") && (roles.includes("admin") || (!deleting && roles.includes("manager")))) {
-    return httpError(400, "权限不足");
-  }
   if (deleting) {
     await write(conn, "DELETE FROM auth_assignment WHERE user_id=?", String(id));
     const { affectedRows } = await write(conn, "DELETE FROM user WHERE id=?", id);
@@ -335,19 +327,19 @@ async function modifyTarget(ctx: Context): Promise<Result> {
   return success({ success: true, data: { id, username: target.username, nickname, organizations: await organizations(conn, id) } });
 }
 
-async function organization(ctx: Context): Promise<Result> {
-  const { action, conn, body } = ctx;
+async function organization(ctx: Context, operation: OrganizationOperation): Promise<Result> {
+  const { conn, body } = ctx;
   const error = (errors: Body) => failure(422, 4220, "参数校验失败", { errors });
   const ok = (data: Body) => success({ code: 0, message: "ok", data });
   const errors: Body = {};
-  if (action.endsWith("-user")) {
+  if (operation === "bind" || operation === "unbind") {
     if ([body.user_id, body.organization_id].some(value => value == null || value === "")) {
       return failure(400, 4000, "缺少必要参数: user_id, organization_id");
     }
     const uid = idOf(body.user_id);
     const org = idOf(body.organization_id);
     const target = uid && await lockUser(conn, uid);
-    const bind = action.endsWith("/bind-user");
+    const bind = operation === "bind";
     if (!uid || (!target && bind)) errors.user_id = ["User Id是无效的。"];
     if (!org || (bind && !(await rows(conn, "SELECT id FROM organization WHERE id=? LOCK IN SHARE MODE", org)).length)) {
       errors.organization_id = ["Organization Id是无效的。"];
@@ -355,7 +347,7 @@ async function organization(ctx: Context): Promise<Result> {
     if (Object.keys(errors).length) return error(errors);
     if (target) {
       const roles = await directRoles(conn, uid);
-      if (roles.includes("root") || highestLevel(roles) > highestLevel(ctx.roles)) return denied();
+      if (targetRestriction(ctx.roles, roles)) return denied();
       if (!await sameMembership(conn, uid, body.expected_organization_ids)) return stale();
       if (bind) {
         await write(conn, "INSERT INTO user_organization(user_id,organization_id) VALUES (?,?) ON DUPLICATE KEY UPDATE user_id=user_id", uid, org);
@@ -367,7 +359,7 @@ async function organization(ctx: Context): Promise<Result> {
   }
   const title = str(body.title).trim();
   if (!title || [...title].length > 255) errors.title = [title ? "Title只能包含至多255个字符。" : "Title不能为空。"];
-  if (action === "v1/organization/create") {
+  if (operation === "create") {
     const name = str(body.name).toLowerCase().trim();
     const occupied = ['Name的值"' + name + '"已经被占用了。'];
     if ([...name].length > 64) errors.name = ["Name只能包含至多64个字符。"];
@@ -464,19 +456,6 @@ async function campusPassword(ctx: Context): Promise<Result> {
   } }, changed);
 }
 
-const namedPermissions = new Map<string, string>([
-  ["v1/plugin-user/create-user", "user-management.create-user"],
-  ["v1/plugin-user/batch-create-users", "user-management.create-user"],
-  ["v1/plugin-user/update-user", "user-management.update-user"],
-  ["v1/plugin-user/delete-user", "user-management.delete-user"],
-  ["v1/plugin-user/change-role", "user-management.change-role"],
-  ["v1/organization/create", "organization.create"],
-  ["v1/organization/update", "organization.update"],
-  ["v1/organization/bind-user", "organization.bind-user"],
-  ["v1/organization/unbind-user", "organization.bind-user"]
-]);
-const people = new Set(["v1/person/create", "v1/person/update", "v1/person/delete", "v1/person/auth"]);
-
 // The caller authenticates the actor, starts the transaction, deduplicates
 // commands, rolls back non-2xx outcomes and revokes sessions after commit.
 export async function executeSharedCommand(conn: PoolConnection, req: Command): Promise<Result> {
@@ -485,7 +464,8 @@ export async function executeSharedCommand(conn: PoolConnection, req: Command): 
     if (!idOf(actorId)) return denied();
     const actor = await lockUser(conn, actorId);
     if (!actor || +actor.status !== 10) return httpError(401, "Your request was made with invalid credentials.");
-    if (action === "v1/auth/touch") {
+    const command = sharedAction(action);
+    if (command?.kind === "touch") {
       if (body.id !== undefined && idOf(body.id) !== actorId) return denied();
       if (!actor.username?.trim()) return httpError(400, "save error");
       await write(conn, "UPDATE user SET updated_at=? WHERE id=?", now(), actorId);
@@ -494,15 +474,17 @@ export async function executeSharedCommand(conn: PoolConnection, req: Command): 
     }
     const roles = await directRoles(conn, actorId);
     const ctx: Context = { ...req, actor, roles, conn };
-    if (action === "v1/user/update") return await updateProfile(ctx);
+    if (command?.kind === "profile") return await updateProfile(ctx);
     if (req.device) return httpError(403, "Device SN sessions cannot create or change account credentials.");
-    if (action === "v1/plugin-campus/password") return await campusPassword(ctx);
-    const permission = namedPermissions.get(action);
-    if (!permission && !people.has(action)) return httpError(404, "Not Found");
-    if (!await authorizeSharedPermission(conn, actorId, action, permission)) return denied();
-    if (action.startsWith("v1/organization/")) return await organization(ctx);
-    if (permission === "user-management.create-user") return await createAccounts(ctx, action.endsWith("/batch-create-users"));
-    return await modifyTarget(ctx);
+    if (command?.kind === "campusPassword") return await campusPassword(ctx);
+    if (!command || command.kind === "invitation") return httpError(404, "Not Found");
+    if (!await authorizeSharedPermission(conn, actorId, action, command.permission)) return denied();
+    switch (command.kind) {
+      case "organization": return await organization(ctx, command.operation);
+      case "createAccounts": return await createAccounts(ctx, command.batch);
+      case "person":
+      case "target": return await modifyTarget(ctx, command);
+    }
   } catch (error) {
     if (duplicate(error)) return failure(409, 4002, "用户名或邮箱已存在");
     return failure(500, 5000, "用户管理操作失败");

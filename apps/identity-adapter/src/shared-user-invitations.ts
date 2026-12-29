@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { PoolConnection } from "mysql2/promise";
 import { RedisClient } from "./invitation-redis.reader.js";
+import { sharedAction } from "./shared-user-actions.js";
 import { authorizeSharedPermission, lockUser } from "./shared-user-permissions.js";
 
 export async function sharedInvitation(
@@ -9,14 +10,16 @@ export async function sharedInvitation(
 ) {
   const actor = await lockUser(conn, actorId);
   if (!actor || +actor.status !== 10) return { status: 401, body: { code: 401, message: "需要登录" } };
-  if (device || !(await authorizeSharedPermission(conn, actorId, action, "user-management.manage-invitations"))) {
+  const command = sharedAction(action);
+  if (device || command?.kind !== "invitation" || !command.permission ||
+      !await authorizeSharedPermission(conn, actorId, action, command.permission)) {
     return { status: 403, body: { code: 2003, message: "没有权限执行此操作" } };
   }
   if (!redisUrl) throw new Error("Shared invitation storage unavailable");
   const client = new RedisClient(redisUrl);
   try {
     await client.connect();
-    if (action === "v1/plugin-user/delete-invitation") {
+    if (command.operation === "delete") {
       const code = typeof body.code === "string" ? body.code : "";
       return code && await client.del("invite:" + code)
         ? { status: 200, body: { code: 0, message: "邀请已撤销" } }
