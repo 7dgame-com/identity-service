@@ -52,3 +52,31 @@ describe.each(["legacy", "identity"] as const)("%s managed user list", (source) 
     }
   });
 });
+
+describe.each(["legacy", "identity"] as const)("%s user search", source => {
+  it("treats LIKE wildcards and the escape character as literal search text in both queries", async () => {
+    for (const [search, pattern] of [
+      ["  student_1 ", "%student\\_1%"], ["50%", "%50\\%%"], ["room\\north", "%room\\\\north%"],
+      ["a%b_c\\d", "%a\\%b\\_c\\\\d%"], ["O'Reilly", "%O'Reilly%"], ["0", "%0%"]
+    ]) {
+      const { reader, queries } = fixture(source);
+      await reader.listManagedUsers({ page: 1, pageSize: 10, search, status: 10 });
+      expect(queries).toHaveLength(2);
+      for (const { sql, values } of queries) {
+        expect(sql).toMatch(/username LIKE \? OR (u\.)?email LIKE \?/);
+        expect(values).toEqual([pattern, pattern, source === "legacy" ? 10 : "active"]);
+      }
+    }
+  });
+
+  it("keeps the current behavior for an omitted or blank query", async () => {
+    for (const search of [undefined, "", "   "]) {
+      const { reader, queries } = fixture(source);
+      await reader.listManagedUsers({ page: 1, pageSize: 10, search });
+      for (const { sql, values } of queries) {
+        expect(sql).not.toContain("LIKE");
+        expect(values).toEqual([]);
+      }
+    }
+  });
+});

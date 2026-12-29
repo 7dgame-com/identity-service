@@ -1,5 +1,5 @@
 import { legacyUserBatch } from "./legacy-user-batch.js";
-import { managedUserOrder, managedUserPage, type ManagedUserListInput } from "./managed-user-list.js";
+import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
@@ -457,9 +457,9 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     const where: string[] = [];
     const params: unknown[] = [];
 
-    if (input.search?.trim()) {
+    const pattern = managedUserSearch(input.search);
+    if (pattern) {
       where.push("(u.username LIKE ? OR u.email LIKE ?)");
-      const pattern = `%${input.search.trim()}%`;
       params.push(pattern, pattern);
     }
     if (input.status !== undefined) {

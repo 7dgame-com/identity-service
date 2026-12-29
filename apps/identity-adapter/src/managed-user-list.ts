@@ -7,6 +7,13 @@ export interface ManagedUserListInput {
   order?: "asc" | "desc";
 }
 
+// Usernames and emails are searched as text. Bind the pattern as a value,
+// keeping the adapter's established trimming of blank searches.
+export function managedUserSearch(search?: string): string | undefined {
+  const term = search?.trim();
+  return term ? "%" + term.replace(/[\\%_]/g, "\\$&") + "%" : undefined;
+}
+
 export function managedUserPage(input: ManagedUserListInput, total: number) {
   const page = Math.max(1, input.page);
   const pageSize = Math.max(1, Math.min(input.pageSize, 100));

@@ -1,4 +1,4 @@
-import { managedUserOrder, managedUserPage, type ManagedUserListInput } from "./managed-user-list.js";
+import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
@@ -279,9 +279,9 @@ export class IamRepository implements OnModuleDestroy {
     const where = ["legacy_user_id IS NOT NULL"];
     const params: unknown[] = [];
 
-    if (input.search?.trim()) {
+    const pattern = managedUserSearch(input.search);
+    if (pattern) {
       where.push("(username LIKE ? OR email LIKE ?)");
-      const pattern = `%${input.search.trim()}%`;
       params.push(pattern, pattern);
     }
 
