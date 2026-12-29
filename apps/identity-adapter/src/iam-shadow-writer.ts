@@ -30,6 +30,7 @@ async function writeUser(connection: PoolConnection, { kind, user }: IdentitySha
   const id = current ?? user.identityUserId;
   const metadata = JSON.stringify(user.metadata ?? {});
   if (kind === "account") {
+    // Account reconciliation and plugin writes do not own the profile.
     await connection.execute(
       `INSERT INTO identity_users
         (id, legacy_user_id, username, email, status, source, metadata)
@@ -47,21 +48,31 @@ async function writeUser(connection: PoolConnection, { kind, user }: IdentitySha
          source = VALUES(source),
          metadata = CASE
            WHEN VALUES(status) = 'inactive' AND VALUES(username) IS NULL AND VALUES(email) IS NULL THEN metadata
+           WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.profile')) = 'OBJECT'
+             THEN JSON_SET(VALUES(metadata), '$.profile', JSON_EXTRACT(metadata, '$.profile'))
            ELSE VALUES(metadata)
          END`,
       [id, user.legacyUserId, user.username, user.email, user.status, metadata]
     );
   } else {
+    // Token claims can be older than the account. Use them only to seed
+    // missing names. Backfill can supply an explicit account status.
+    // info is replaced as one JSON value, including nested JSON nulls.
     await connection.execute(
       `INSERT INTO identity_users
         (id, legacy_user_id, username, email, status, source, metadata)
        VALUES (?, ?, ?, NULL, ?, 'legacy-shadow', ?)
        ON DUPLICATE KEY UPDATE
-         username = COALESCE(VALUES(username), username),
-         status = VALUES(status),
+         username = COALESCE(username, VALUES(username)),
+         status = COALESCE(?, status),
          source = VALUES(source),
-         metadata = JSON_MERGE_PATCH(COALESCE(metadata, JSON_OBJECT()), VALUES(metadata))`,
-      [id, user.legacyUserId, user.username, user.status ?? "active", metadata]
+         metadata = CASE
+           WHEN JSON_CONTAINS_PATH(VALUES(metadata), 'one', '$.profile.info') THEN JSON_SET(
+             JSON_MERGE_PATCH(COALESCE(metadata, JSON_OBJECT()), JSON_REMOVE(VALUES(metadata), '$.profile.info')),
+             '$.profile.info', JSON_EXTRACT(VALUES(metadata), '$.profile.info'))
+           ELSE JSON_MERGE_PATCH(COALESCE(metadata, JSON_OBJECT()), VALUES(metadata))
+         END`,
+      [id, user.legacyUserId, user.username, user.status ?? "active", metadata, user.status ?? null]
     );
   }
   // If this was a new user, an unrelated account might already own the

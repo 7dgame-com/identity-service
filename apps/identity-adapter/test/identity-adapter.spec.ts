@@ -4808,6 +4808,27 @@ describe("identity-adapter profile write legacy-proxy API", () => {
     expect(JSON.stringify(response.body)).not.toContain("babamama");
   });
 
+  it.each([null, {}])("treats a legacy empty object and stored %j as equivalent in preview and backfill", async info => {
+    const iamRepository = new FakeIamRepository();
+    iamRepository.identityUsers.set(25, {
+      id: "legacy:25", legacyUserId: 25, status: "active", metadata: { profile: { nickname: null, info } }
+    });
+    app = await createLifecycleTestApp(undefined, iamRepository, undefined, new FakeProfileWriteOperationRepository());
+    const dry = await request(app.getHttpServer())
+      .post("/internal/profile-write/reconciliation/dry-run")
+      .set("x-identity-internal-token", "profile-write-test-token")
+      .send({ legacyUserIds: [25] })
+      .expect(201);
+    expect(dry.body.data.items).toEqual([]);
+    const fill = await request(app.getHttpServer())
+      .post("/internal/profile-write/reconciliation/backfill-shadow")
+      .set("x-identity-internal-token", "profile-write-test-token")
+      .send({ legacyUserIds: [25], applyShadow: true, confirmApplyShadow: true })
+      .expect(201);
+    expect(fill.body.data).toMatchObject({ sampleCount: 1, plannedWriteCount: 0, shadowWriteCount: 0 });
+    expect(iamRepository.profileShadowWrites).toHaveLength(0);
+  });
+
   it("previews profile reconciliation shadow backfill without writing by default", async () => {
     const operations = new FakeProfileWriteOperationRepository();
     const iamRepository = new FakeIamRepository();

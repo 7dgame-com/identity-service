@@ -35,6 +35,50 @@ function user(id: number, username = "original") {
 const org = (organizationId: number) => ({ organizationId, organizationRole: "member", metadata: {} });
 
 describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transactions", () => {
+  it("keeps account state and unrelated fields when patching a profile", () => withSubject(async (repo, id) => {
+    await repo.upsertIdentityUserShadow({
+      ...user(id), status: "inactive", email: "account@example.test", metadata: { legacyCreatedAt: 77 }
+    });
+    await repo.upsertIdentityUserProfileShadow({
+      identityUserId: user(id).identityUserId, legacyUserId: id, username: "stale-token-name",
+      metadata: { profile: { nickname: "new" } }
+    });
+    expect(await repo.getIdentityUserByLegacyId(id)).toMatchObject({
+      username: "original", email: "account@example.test", status: "inactive",
+      metadata: { legacyCreatedAt: 77, profile: { nickname: "new" } }
+    });
+    await repo.upsertIdentityUserProfileShadow({
+      identityUserId: user(id).identityUserId, legacyUserId: id, username: null,
+      status: "active", metadata: { profile: { nickname: "refreshed" } }
+    });
+    expect((await repo.getIdentityUserByLegacyId(id))?.status).toBe("active");
+  }), 30_000);
+
+  it("replaces info as one field and retains its JSON nulls, the avatar and omitted fields", () => withSubject(async (repo, id) => {
+    const patch = (profile: Record<string, unknown>) => repo.upsertIdentityUserProfileShadow({
+      identityUserId: user(id).identityUserId, legacyUserId: id, username: "name", metadata: { profile }
+    });
+    const read = async () => (await repo.getIdentityUserByLegacyId(id))?.metadata;
+    await patch({ info: { old: true, nested: { remove: true } }, avatar_id: 7 });
+    const info = { nested: { keep: null }, values: [false, 0, null] };
+    await patch({ info });
+    await patch({ nickname: "now" });
+    expect(await read()).toEqual({ profile: { info, avatar_id: 7, nickname: "now" } });
+    await patch({ info: null });
+    expect(await read()).toEqual({ profile: { info: null, avatar_id: 7, nickname: "now" } });
+  }), 30_000);
+
+  it("keeps the profile across later account reconciliation and plugin updates", () => withSubject(async (repo, id) => {
+    const profile = { nickname: "updated", info: { note: "test" }, avatar_id: 9 };
+    await repo.upsertIdentityUserProfileShadow({
+      identityUserId: user(id).identityUserId, legacyUserId: id, username: "first", metadata: { profile }
+    });
+    for (const source of ["iam-reconciliation", "plugin-user-dual-write"]) {
+      await repo.upsertIdentityUserShadow({ ...user(id), metadata: { source } });
+      expect((await repo.getIdentityUserByLegacyId(id))?.metadata).toEqual({ source, profile });
+    }
+  }), 30_000);
+
   it("never repurposes an unrelated identity when its primary key collides", () => withSubject(async (repo, id, db) => {
     const key = "other:" + randomUUID();
     await db.execute("INSERT INTO identity_users(id, legacy_user_id, username) VALUES(?, NULL, 'unmapped')", [key]);

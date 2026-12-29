@@ -207,7 +207,7 @@ export class ProfileWriteService {
         );
       }
 
-      if (!sameCanonical(profile.info ?? null, normalizeEmptyObject(user.userInfo))) {
+      if (!sameProfileInfo(profile.info, user.userInfo)) {
         items.push(
           profileReconciliationItem("p2", user, identity.id, "profile.info", normalizeEmptyObject(user.userInfo), profile.info ?? null, {
             message: "Legacy user_info.info and identity profile shadow info differ."
@@ -263,7 +263,7 @@ export class ProfileWriteService {
         !identity ||
         !profile ||
         !sameCanonical(profile.nickname ?? null, metadata.profile.nickname ?? null) ||
-        !sameCanonical(profile.info ?? null, metadata.profile.info ?? null);
+        !sameProfileInfo(profile.info, metadata.profile.info);
 
       plans.push({
         legacyUserId: user.id,
@@ -992,6 +992,10 @@ function nextProfileReconciliationAction(items: ProfileReconciliationItem[]): st
 
 function sameCanonical(left: unknown, right: unknown): boolean {
   return stableStringify(left) === stableStringify(right);
+}
+
+function sameProfileInfo(left: unknown, right: unknown): boolean {
+  return sameCanonical(normalizeEmptyObject(left), normalizeEmptyObject(right));
 }
 
 function normalizeEmptyObject(value: unknown): unknown {
