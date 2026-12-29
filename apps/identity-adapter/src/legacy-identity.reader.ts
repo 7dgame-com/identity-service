@@ -1,3 +1,4 @@
+import { legacyUserBatch } from "./legacy-user-batch.js";
 import { managedUserOrder, managedUserPage, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
@@ -254,20 +255,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       this.getUserOrganizations(id)
     ]);
 
-    return {
-      id: Number(user.id),
-      username: user.username ?? null,
-      email: user.email ?? null,
-      status: Number(user.status),
-      nickname: user.nickname ?? null,
-      emailVerifiedAt: numberOrNull(user.emailVerifiedAt),
-      createdAt: numberOrNull(user.createdAt),
-      updatedAt: numberOrNull(user.updatedAt),
-      userInfo: parseJsonMaybe(user.userInfo),
-      roles,
-      organizations,
-      source: "legacy"
-    };
+    return normalizeUser(user, roles, organizations);
   }
 
   async getUserCredentialByUsername(username: string): Promise<LegacyUserCredential | null> {
@@ -298,6 +286,26 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     };
   }
 
+  private async readUserList(ids: number[]): Promise<LegacyUserReadModel[]> {
+    if (!ids.length) return [];
+    const options = {
+      firstProfile: this.config.sharedWritePhase !== "off",
+      includeOrganizations: await this.tableExists("organization") && await this.tableExists("user_organization")
+    };
+    const users: LegacyUserReadModel[] = [];
+    // Management pages contain at most 100 users. Cursor and organization
+    // reads can be larger, so keep their IN lists and pool usage bounded too.
+    const batchSize = 100;
+    for (let i = 0; i < ids.length; i += batchSize) {
+      const batch = await legacyUserBatch(ids.slice(i, i + batchSize),
+        (sql, params) => this.query<RowDataPacket[]>(sql, params), options);
+      for (const { user, roles, organizations } of batch) {
+        users.push(normalizeUser(user, legacyRoleNamesFromAssignments(roles), organizations.map(normalizeOrganization)));
+      }
+    }
+    return users;
+  }
+
   async listUsers(input: LegacyUserListInput): Promise<LegacyUserReadModel[]> {
     if (!this.pool) {
       return [];
@@ -313,8 +321,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       [input.afterId]
     );
 
-    const users = await Promise.all(rows.map((row) => this.getUserById(Number(row.id))));
-    return users.filter((user): user is LegacyUserReadModel => user !== null);
+    return this.readUserList(rows.map(row => Number(row.id)));
   }
 
   async listUsersByOrganization(organizationId: number): Promise<LegacyUserReadModel[]> {
@@ -329,8 +336,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
         ORDER BY user_id ASC`,
       [organizationId]
     );
-    const users = await Promise.all(rows.map((row) => this.getUserById(Number(row.userId))));
-    return users.filter((user): user is LegacyUserReadModel => user !== null);
+    return this.readUserList(rows.map(row => Number(row.userId)));
   }
 
   async readOrganizationCandidateSourceSnapshot(): Promise<LegacyOrganizationCandidateSourceSnapshot> {
@@ -485,11 +491,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       params
     );
 
-    const users = await Promise.all(rows.map((row) => this.getUserById(Number(row.id))));
-    return {
-      users: users.filter((user): user is LegacyUserReadModel => user !== null),
-      ...pagination
-    };
+    return { users: await this.readUserList(rows.map(row => Number(row.id))), ...pagination };
   }
 
   async listRoles(): Promise<LegacyRole[]> {
@@ -733,6 +735,23 @@ export function legacyRoleNamesFromAssignments(rows: Array<{ role: unknown; type
     .filter((row) => Number(row.type) === 1)
     .map((row) => String(row.role).trim())
     .filter(Boolean);
+}
+
+function normalizeUser(user: RowDataPacket, roles: string[], organizations: LegacyOrganization[]): LegacyUserReadModel {
+  return {
+    id: Number(user.id),
+    username: user.username ?? null,
+    email: user.email ?? null,
+    status: Number(user.status),
+    nickname: user.nickname ?? null,
+    emailVerifiedAt: numberOrNull(user.emailVerifiedAt),
+    createdAt: numberOrNull(user.createdAt),
+    updatedAt: numberOrNull(user.updatedAt),
+    userInfo: parseJsonMaybe(user.userInfo),
+    roles,
+    organizations,
+    source: "legacy"
+  };
 }
 
 function normalizeOrganization(row: RowDataPacket): LegacyOrganization {

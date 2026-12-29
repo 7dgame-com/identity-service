@@ -1,0 +1,80 @@
+import { describe, expect, it } from "vitest";
+import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
+
+function fixture(ids: number[], options: { organizations?: boolean; phase?: string; fail?: boolean; missing?: number } = {}) {
+  const calls: string[] = [];
+  const pool = {
+    async query(sql: string, values: unknown[]) {
+      calls.push(sql.replace(/\s+/g, " ").trim());
+      if (sql.startsWith("SHOW TABLES")) return [options.organizations === false ? [] : [{}]];
+      if (sql.includes("COUNT(*)")) return [[{ total: ids.length }]];
+      if (/^SELECT (?:u\.)?id\s+FROM user\b/.test(sql)) return [ids.map(id => ({ id }))];
+      if (sql.includes("SELECT user_id AS userId")) return [ids.map(id => ({ userId: id }))];
+      const keys = values[0] as number[];
+      expect(Array.isArray(keys)).toBe(true);
+      expect(keys.length).toBeLessThanOrEqual(100);
+      if (sql.includes("FROM user u")) {
+        return [keys.slice().reverse().filter(id => id !== options.missing).map(id => ({
+          id, status: "10", username: "person" + id, nickname: null, email: null,
+          createdAt: "123", updatedAt: null, userInfo: id === 1 ? '{"first":1}' : null
+        }))];
+      }
+      if (sql.includes("auth_assignment")) {
+        expect(keys.every(id => typeof id === "string")).toBe(true);
+        expect(sql).toMatch(/ai\.type\s*=\s*1/);
+        return [[{ userId: "1 ", role: " manager ", type: 1 }, { userId: "1", role: "user", type: 1 },
+          { userId: "1", role: "permission", type: 2 }]];
+      }
+      if (options.fail) throw new Error("fixture membership failure");
+      expect(sql).toMatch(/ORDER BY uo\.user_id,\s*o\.title,\s*o\.id/);
+      return [[{ userId: 2, id: 8, name: "test", title: "A", createdAt: 123, updatedAt: null }]];
+    }
+  };
+  const reader = Object.assign(Object.create(LegacyIdentityReader.prototype), {
+    pool, config: { sharedWritePhase: options.phase ?? "access" }
+  }) as LegacyIdentityReader;
+  return { reader, calls };
+}
+
+describe("legacy user list batch reads", () => {
+  it.each([1, 20, 100])("keeps the requested order and association boundaries for a %i-user page", async size => {
+    const ids = Array.from({ length: size }, (_, i) => size - i);
+    const { reader, calls } = fixture(ids);
+    const result = await reader.listManagedUsers({ page: 1, pageSize: size });
+    expect(calls.length).toBeLessThanOrEqual(7);
+    expect(result.users.map(user => user.id)).toEqual(ids);
+    expect(result.users.at(-1)).toEqual({
+      id: 1, username: "person1", email: null, nickname: null, status: 10, createdAt: 123, updatedAt: null,
+      emailVerifiedAt: null, userInfo: { first: 1 }, roles: ["manager", "user"], organizations: [], source: "legacy"
+    });
+    if (size > 1) expect(result.users.at(-2)).toMatchObject({
+      id: 2, roles: [], organizations: [{ id: 8, name: "test", title: "A", createdAt: 123, updatedAt: null }]
+    });
+    expect(calls.some(sql => sql.includes("ORDER BY ui.id ASC LIMIT 1"))).toBe(true);
+  });
+
+  it("keeps missing organization tables optional, skips deleted rows and preserves legacy profile selection", async () => {
+    const { reader, calls } = fixture([2, 1, 7], { phase: "off", organizations: false, missing: 7 });
+    const result = await reader.listUsersByOrganization(99);
+    expect(result).toEqual([]);
+    const fallback = fixture([2, 1, 7], { phase: "off", organizations: false, missing: 7 });
+    const users = await fallback.reader.listUsers({ afterId: 0, limit: 20 });
+    expect(users.map(user => user.id)).toEqual([2, 1]);
+    expect(users.every(user => !user.organizations.length)).toBe(true);
+    expect(fallback.calls.some(sql => sql.includes("ORDER BY ui.id"))).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("bounds larger cursor and organization lists and propagates query failures", async () => {
+    const ids = Array.from({ length: 205 }, (_, i) => i + 1);
+    const { reader, calls } = fixture(ids);
+    const rows = await reader.listUsers({ afterId: 0, limit: 5000 });
+    expect(rows.map(user => user.id)).toEqual(ids);
+    expect(calls.length).toBeLessThanOrEqual(12);
+    const org = fixture(ids);
+    expect((await org.reader.listUsersByOrganization(42)).map(user => user.id)).toEqual(ids);
+    expect(org.calls.length).toBeLessThanOrEqual(13);
+    await expect(fixture([2, 1], { fail: true }).reader.listUsers({ afterId: 0, limit: 2 }))
+      .rejects.toThrow("fixture membership failure");
+  });
+});
