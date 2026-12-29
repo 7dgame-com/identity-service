@@ -346,6 +346,15 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT user_id FROM auth_assignment WHERE user_id IN ('4','04')")).toEqual([{ user_id: "04" }]);
   });
 
+  it("rejects malformed status before changing the target or revoking sessions", async () => {
+    for (const status of [null, false, [], 1, 10.5, "10x", 32768]) {
+      const result = await command(plugin + "update-user", 2, { id: 4, status, nickname: "not saved" });
+      expect(result).toMatchObject({ status: 400, body: { code: 4001, message: "账号状态无效" } });
+      expect(result.revokeUserIds).toBeUndefined();
+    }
+    expect(await read("SELECT nickname,status FROM user WHERE id=4")).toEqual([{ nickname: null, status: 10 }]);
+  });
+
   it("A04–A06 revokes disabled, password-changed and deleted users while protecting self and root", async () => {
     expect((await command(plugin + "update-user", 1, { id: 4, status: 0 })).revokeUserIds).toEqual([4]);
     expect((await command("v1/user/update", 4, { nickname: "blocked" })).status).toBe(401);

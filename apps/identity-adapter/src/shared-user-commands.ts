@@ -14,6 +14,7 @@ import { addMemberships, replaceMemberships } from "./shared-user-memberships.js
 import { lockProfile } from "./shared-user-avatars.js";
 import { deleteLockedAccount } from "./shared-user-deletion.js";
 import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
+import { validStatus } from "./shared-user-status.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
 export { authorizeSharedPermission };
@@ -161,7 +162,6 @@ async function insertAccount(conn: PoolConnection, body: Body, username: string,
   return id;
 }
 
-const validStatus = (value: unknown) => value === undefined || value === 0 || value === 10 || value === "0" || value === "10";
 async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
   const { conn, body, roles } = ctx;
   const ids = await validateOrganizations(conn, body.organization_ids === undefined ? [] : body.organization_ids);
