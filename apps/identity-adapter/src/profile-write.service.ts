@@ -1,3 +1,4 @@
+import { parseProfileReconciliationInput, type ProfileReconciliationInput } from "./profile-reconciliation-input.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
@@ -238,7 +239,7 @@ export class ProfileWriteService {
   }
 
   async reconciliationBackfillShadow(rawInput: unknown) {
-    const input = parseProfileBackfillInput(rawInput);
+    const input = parseProfileReconciliationInput(rawInput);
     if (!this.legacyReader.isConfigured()) {
       throw new ServiceUnavailableException({
         code: "PROFILE_RECONCILIATION_LEGACY_SOURCE_NOT_CONFIGURED",
@@ -277,7 +278,7 @@ export class ProfileWriteService {
     }
 
     const writePlans = plans.filter((plan) => plan.needsWrite);
-    const applyShadow = input.applyShadow && input.confirmApplyShadow;
+    const { applyShadow } = input;
     if (applyShadow) {
       for (const plan of writePlans) {
         await this.iamRepository.upsertIdentityUserProfileShadow({
@@ -299,9 +300,9 @@ export class ProfileWriteService {
       shadowWriteCount: applyShadow ? writePlans.length : 0,
       reasonCounts: countProfileBackfillReasons(plans),
       cursor: {
-        afterLegacyUserId: input.afterLegacyUserId ?? 0,
-        limit: input.limit ?? 50,
-        nextAfterLegacyUserId: users.length > 0 ? users[users.length - 1]!.id : input.afterLegacyUserId ?? 0
+        afterLegacyUserId: input.afterLegacyUserId,
+        limit: input.limit,
+        nextAfterLegacyUserId: users.length > 0 ? users[users.length - 1]!.id : input.afterLegacyUserId
       },
       evidence: {
         rawProfileValuesRedacted: true,
@@ -367,14 +368,14 @@ export class ProfileWriteService {
   }
 
   private async loadReconciliationUsers(input: ProfileReconciliationInput): Promise<LegacyUserReadModel[]> {
-    if (input.legacyUserIds?.length) {
+    if (input.legacyUserIds) {
       const users = await Promise.all(input.legacyUserIds.map((id) => this.legacyReader.getUserById(id)));
       return users.filter((user): user is LegacyUserReadModel => user !== null);
     }
 
     return this.legacyReader.listUsers({
-      afterId: input.afterLegacyUserId ?? 0,
-      limit: input.limit ?? 50
+      afterId: input.afterLegacyUserId,
+      limit: input.limit
     });
   }
 
@@ -826,17 +827,6 @@ interface ProfileWriteRolloutDecision {
   claims: VerifiedAccessToken | null;
 }
 
-interface ProfileReconciliationInput {
-  legacyUserIds?: number[];
-  afterLegacyUserId?: number;
-  limit?: number;
-}
-
-interface ProfileBackfillInput extends ProfileReconciliationInput {
-  applyShadow: boolean;
-  confirmApplyShadow: boolean;
-}
-
 interface ProfileBackfillPlan {
   legacyUserId: number;
   identityUserId: string;
@@ -882,31 +872,6 @@ function profileWriteRolloutReadiness(iam: ReturnType<typeof loadConfig>["iam"])
     percentage,
     selectionConfigured,
     unselectedBehavior: "legacy-proxy"
-  };
-}
-
-function parseProfileReconciliationInput(rawInput: unknown): ProfileReconciliationInput {
-  const object = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-  const legacyUserIds = Array.isArray(object.legacyUserIds)
-    ? object.legacyUserIds.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0).slice(0, 100)
-    : undefined;
-  const afterLegacyUserId = positiveIntegerOrUndefined(object.afterLegacyUserId);
-  const limit = Math.max(1, Math.min(500, positiveIntegerOrUndefined(object.limit) ?? 50));
-
-  return {
-    legacyUserIds: legacyUserIds && legacyUserIds.length > 0 ? legacyUserIds : undefined,
-    afterLegacyUserId,
-    limit
-  };
-}
-
-function parseProfileBackfillInput(rawInput: unknown): ProfileBackfillInput {
-  const object = rawInput && typeof rawInput === "object" && !Array.isArray(rawInput) ? (rawInput as Record<string, unknown>) : {};
-  const base = parseProfileReconciliationInput(rawInput);
-  return {
-    ...base,
-    applyShadow: object.applyShadow === true,
-    confirmApplyShadow: object.confirmApplyShadow === true
   };
 }
 
@@ -1025,11 +990,6 @@ function stableStringify(value: unknown): string {
 
   const entries = Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right));
   return `{${entries.map(([key, child]) => `${JSON.stringify(key)}:${stableStringify(child)}`).join(",")}}`;
-}
-
-function positiveIntegerOrUndefined(value: unknown): number | undefined {
-  const numeric = Number(value);
-  return Number.isInteger(numeric) && numeric > 0 ? numeric : undefined;
 }
 
 function blockedReasonsForMode(mode: string): string[] {

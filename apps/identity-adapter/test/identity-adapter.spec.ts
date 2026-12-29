@@ -4829,6 +4829,44 @@ describe("identity-adapter profile write legacy-proxy API", () => {
     expect(iamRepository.profileShadowWrites).toHaveLength(0);
   });
 
+  it("rejects invalid profile selectors before either endpoint can fall back to a page of users", async () => {
+    const iamRepository = new FakeIamRepository();
+    app = await createLifecycleTestApp(undefined, iamRepository, undefined, new FakeProfileWriteOperationRepository());
+    const invalid = [
+      { legacyUserIds: [] }, { legacyUserIds: [true] }, { legacyUserIds: [[25]] }, { legacyUserIds: [25, "bad"] },
+      { legacyUserIds: ["9007199254740993"] }, { legacyUserIds: null }, { legacyUserId: 25 },
+      { afterLegacyUserId: -1 }, { afterLegacyUserId: "invalid" }, { limit: 0 }, { limit: false }
+    ];
+    for (const path of ["backfill-shadow", "dry-run"]) {
+      for (const filter of invalid) {
+        const result = await request(app.getHttpServer())
+          .post("/internal/profile-write/reconciliation/" + path)
+          .set("x-identity-internal-token", "profile-write-test-token")
+          .send({ ...filter, applyShadow: true, confirmApplyShadow: true })
+          .expect(400);
+        expect(result.body.code).toBe("INVALID_PROFILE_RECONCILIATION_PAYLOAD");
+      }
+    }
+    expect(iamRepository.profileShadowWrites).toHaveLength(0);
+  });
+
+  it("respects an explicit profile dry run and targets each selected account once", async () => {
+    const iamRepository = new FakeIamRepository();
+    app = await createLifecycleTestApp(undefined, iamRepository, undefined, new FakeProfileWriteOperationRepository());
+    const server = app.getHttpServer();
+    const run = (dryRun: boolean) => request(server)
+      .post("/internal/profile-write/reconciliation/backfill-shadow")
+      .set("x-identity-internal-token", "profile-write-test-token")
+      .send({ dryRun, legacyUserIds: ["025", 25], applyShadow: true, confirmApplyShadow: true })
+      .expect(201);
+    const preview = await run(true);
+    expect(preview.body.data).toMatchObject({ dryRun: true, plannedWriteCount: 1, shadowWriteCount: 0 });
+    expect(iamRepository.profileShadowWrites).toHaveLength(0);
+    const apply = await run(false);
+    expect(apply.body.data).toMatchObject({ dryRun: false, sampleCount: 1, shadowWriteCount: 1 });
+    expect(iamRepository.profileShadowWrites.map(input => input.legacyUserId)).toEqual([25]);
+  });
+
   it("previews profile reconciliation shadow backfill without writing by default", async () => {
     const operations = new FakeProfileWriteOperationRepository();
     const iamRepository = new FakeIamRepository();
