@@ -4,7 +4,7 @@ import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailabl
 import { loadConfig } from "./config.js";
 import { IamRepository } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
-import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
+import { LegacyIdentityReader, type LegacyProfile } from "./legacy-identity.reader.js";
 import {
   ProfileWriteOperationRepository,
   profileWriteCompensationMetadata,
@@ -369,16 +369,10 @@ export class ProfileWriteService {
     });
   }
 
-  private async loadReconciliationUsers(input: ProfileReconciliationInput): Promise<LegacyUserReadModel[]> {
-    if (input.legacyUserIds) {
-      const users = await Promise.all(input.legacyUserIds.map((id) => this.legacyReader.getUserById(id)));
-      return users.filter((user): user is LegacyUserReadModel => user !== null);
-    }
-
-    return this.legacyReader.listUsers({
-      afterId: input.afterLegacyUserId,
-      limit: input.limit
-    });
+  private loadReconciliationUsers(input: ProfileReconciliationInput): Promise<LegacyProfile[]> {
+    return this.legacyReader.listProfiles(input.legacyUserIds
+      ? { ids: input.legacyUserIds }
+      : { afterId: input.afterLegacyUserId, limit: input.limit });
   }
 
   private dualWriteRolloutDecision(request: ProfileWriteRequest): ProfileWriteRolloutDecision {
@@ -878,7 +872,7 @@ function profileWriteRolloutReadiness(iam: ReturnType<typeof loadConfig>["iam"])
 }
 
 function profileShadowMetadataFromLegacyUser(
-  user: LegacyUserReadModel,
+  user: LegacyProfile,
   source: "profile-write-dual-write" | "profile-write-reconciliation-backfill"
 ): ProfileBackfillPlan["metadata"] {
   return {
@@ -891,7 +885,7 @@ function profileShadowMetadataFromLegacyUser(
   };
 }
 
-function identityStatusFromLegacyUser(user: LegacyUserReadModel): string {
+function identityStatusFromLegacyUser(user: LegacyProfile): string {
   return user.status === 10 ? "active" : "inactive";
 }
 
@@ -906,7 +900,7 @@ function countProfileBackfillReasons(plans: ProfileBackfillPlan[]): Record<Profi
 
 function profileReconciliationItem(
   severity: ProfileReconciliationItem["severity"],
-  legacyUser: LegacyUserReadModel,
+  legacyUser: LegacyProfile,
   identityUserId: string,
   fieldPath: string,
   legacyValue: unknown,

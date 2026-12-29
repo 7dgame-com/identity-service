@@ -1,5 +1,5 @@
 import { legacyRbacSnapshot, type LegacyRbacSnapshot } from "./legacy-rbac-snapshot.js";
-import { legacyUserBatch } from "./legacy-user-batch.js";
+import { legacyProfileInfo, legacyUserBatch } from "./legacy-user-batch.js";
 import { legacyRoleUserMatch, managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
@@ -85,6 +85,9 @@ export interface LegacyUserListInput {
   afterId: number;
   limit: number;
 }
+
+export type LegacyProfile = Pick<LegacyUserReadModel, "id" | "username" | "nickname" | "status" | "userInfo">;
+export type LegacyProfileSelection = { ids: readonly number[] } | LegacyUserListInput;
 
 export const LEGACY_ORGANIZATION_CANDIDATE_SOURCE_SNAPSHOT_CONTRACT =
   "legacy-organization-candidate-source-snapshot/v1" as const;
@@ -297,6 +300,25 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       }
     }
     return users;
+  }
+
+  async listProfiles(input: LegacyProfileSelection): Promise<LegacyProfile[]> {
+    if (!this.pool || ("ids" in input && !input.ids.length)) return [];
+
+    // Select the page and its data in one statement so a concurrent update
+    // cannot split a reconciliation across two versions of the same batch.
+    const filter = "ids" in input ? "u.id IN (?)" : "u.id > ? ORDER BY u.id ASC LIMIT ?";
+    const rows = await this.query<RowDataPacket[]>(
+      `SELECT u.id, u.username, u.status, u.nickname,
+              ${legacyProfileInfo(this.config.sharedWritePhase !== "off")}
+         FROM user u
+        WHERE ${filter}`,
+      "ids" in input ? [input.ids] : [input.afterId, input.limit]
+    );
+    const profiles = rows.map(normalizeProfile);
+    if (!("ids" in input)) return profiles;
+    const byId = new Map(profiles.map(profile => [profile.id, profile]));
+    return input.ids.flatMap(id => byId.get(id) ?? []);
   }
 
   async listUsers(input: LegacyUserListInput): Promise<LegacyUserReadModel[]> {
@@ -634,17 +656,28 @@ export function legacyRoleNamesFromAssignments(rows: Array<{ role: unknown; type
     .filter(Boolean);
 }
 
-function normalizeUser(user: RowDataPacket, roles: string[], organizations: LegacyOrganization[]): LegacyUserReadModel {
+function normalizeProfile(user: RowDataPacket): LegacyProfile {
   return {
     id: Number(user.id),
     username: user.username ?? null,
-    email: user.email ?? null,
     status: Number(user.status),
     nickname: user.nickname ?? null,
+    userInfo: parseJsonMaybe(user.userInfo)
+  };
+}
+
+function normalizeUser(user: RowDataPacket, roles: string[], organizations: LegacyOrganization[]): LegacyUserReadModel {
+  const { id, username, status, nickname, userInfo } = normalizeProfile(user);
+  return {
+    id,
+    username,
+    email: user.email ?? null,
+    status,
+    nickname,
     emailVerifiedAt: numberOrNull(user.emailVerifiedAt),
     createdAt: numberOrNull(user.createdAt),
     updatedAt: numberOrNull(user.updatedAt),
-    userInfo: parseJsonMaybe(user.userInfo),
+    userInfo,
     roles,
     organizations,
     source: "legacy"

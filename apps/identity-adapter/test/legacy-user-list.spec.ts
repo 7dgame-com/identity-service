@@ -37,6 +37,40 @@ function fixture(ids: number[], options: { organizations?: boolean; phase?: stri
   return { reader, calls };
 }
 
+describe("legacy profile reconciliation reads", () => {
+  it.each(["off", "accounts", "access"])("reads only profile fields and restores ID order in %s mode", async phase => {
+    const { reader, calls } = fixture([2, 7, 1], { phase, missing: 7 });
+    expect(await reader.listProfiles({ ids: [2, 7, 1] })).toEqual([
+      { id: 2, username: "person2", status: 10, nickname: null, userInfo: null },
+      { id: 1, username: "person1", status: 10, nickname: null, userInfo: { first: 1 } }
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain("u.id IN (?)");
+    expect(calls[0]).not.toMatch(/auth_|organization|email|password/);
+    expect(calls[0].includes("ORDER BY ui.id ASC LIMIT 1")).toBe(phase !== "off");
+  });
+
+  it("uses one cursor query, preserving missing and non-JSON profile values", async () => {
+    const calls: unknown[][] = [];
+    const pool = {
+      async query(sql: string, values: unknown[]) {
+        expect(sql.replace(/\s+/g, " ")).toContain("WHERE u.id > ? ORDER BY u.id ASC LIMIT ?");
+        calls.push(values);
+        return [[{ id: "4", status: 0, userInfo: "old text" }, { id: 5, status: "10", userInfo: "[1]" }]];
+      }
+    };
+    const reader = Object.assign(Object.create(LegacyIdentityReader.prototype), {
+      pool, config: { sharedWritePhase: "access" }
+    }) as LegacyIdentityReader;
+    expect(await reader.listProfiles({ ids: [] })).toEqual([]);
+    expect(await reader.listProfiles({ afterId: 3, limit: 500 })).toEqual([
+      { id: 4, status: 0, userInfo: "old text", username: null, nickname: null },
+      { id: 5, status: 10, userInfo: [1], username: null, nickname: null }
+    ]);
+    expect(calls).toEqual([[3, 500]]);
+  });
+});
+
 describe("legacy user list batch reads", () => {
   it.each([1, 20, 100])("keeps the requested order and association boundaries for a %i-user page", async size => {
     const ids = Array.from({ length: size }, (_, i) => size - i);

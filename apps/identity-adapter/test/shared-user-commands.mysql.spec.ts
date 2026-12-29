@@ -133,6 +133,17 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
   });
 
+  it("reconciles one profile per account for both explicit IDs and cursor pages", async () => {
+    const reader = new LegacyIdentityReader();
+    try {
+      const first = { id: 6, username: "daisy", status: 10, nickname: null, userInfo: { original: 101 } };
+      const missing = { id: 5, username: "external", status: 10, nickname: null, userInfo: null };
+      expect(await reader.listProfiles({ ids: [6, 1000, 5] })).toEqual([first, missing]);
+      expect(await reader.listProfiles({ afterId: 4, limit: 2 })).toEqual([missing, first]);
+      expect(await reader.listProfiles({ afterId: 4, limit: 1 })).toEqual([missing]);
+    } finally { await reader.onModuleDestroy(); }
+  });
+
   it("A01 reads and updates only the lowest profile id among seven historical records", async () => {
     const reader = new LegacyIdentityReader();
     try {

@@ -31,6 +31,7 @@ import { JwtIssuerService } from "../src/jwt-issuer.service.js";
 import {
   LegacyIdentityReader,
   legacyRoleNamesFromAssignments,
+  type LegacyProfileSelection,
   type LegacyUserReadModel
 } from "../src/legacy-identity.reader.js";
 import { LegacySessionRevocationService } from "../src/legacy-session-revocation.service.js";
@@ -176,6 +177,12 @@ class FakeLegacyIdentityReader {
       nickname: "babamama",
       passwordHash: this.passwordHash
     };
+  }
+
+  async listProfiles(input: LegacyProfileSelection) {
+    if (!("ids" in input)) return this.listUsers(input);
+    const users = await Promise.all(input.ids.map(id => this.getUserById(id)));
+    return users.filter(user => user !== null);
   }
 
   async listUsers(input: { afterId: number; limit: number }) {

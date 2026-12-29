@@ -8,8 +8,14 @@ type ProfileRows = {
   organizations: RowDataPacket[];
 };
 
-// Fetch associations for one page only. Selecting a single profile avoids
-// extra users when legacy user_info contains several rows for the same ID.
+// Some legacy accounts have multiple user_info rows. Keep the same selection
+// for full users and profile-only reads, including databases without ui.id.
+export function legacyProfileInfo(firstProfile: boolean): string {
+  return `(SELECT ui.info FROM user_info ui WHERE ui.user_id = u.id
+             ${firstProfile ? "ORDER BY ui.id ASC" : ""} LIMIT 1) AS userInfo`;
+}
+
+// Fetch associations for one page only.
 export async function legacyUserBatch(
   ids: number[],
   read: ReadRows,
@@ -19,8 +25,7 @@ export async function legacyUserBatch(
   const rows = await read(
     `SELECT u.id, u.username, u.email, u.status, u.nickname,
             u.email_verified_at AS emailVerifiedAt, u.created_at AS createdAt, u.updated_at AS updatedAt,
-            (SELECT ui.info FROM user_info ui WHERE ui.user_id = u.id
-              ${options.firstProfile ? "ORDER BY ui.id ASC" : ""} LIMIT 1) AS userInfo
+            ${legacyProfileInfo(options.firstProfile)}
        FROM user u
       WHERE u.id IN (?)`,
     [ids]
