@@ -2,6 +2,7 @@ import { mysqlServerKey } from "../src/mysql-server-key.js";
 import mysql, { type Pool, type PoolConnection, type RowDataPacket } from "mysql2/promise";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountRegistrationRepository } from "../src/account-registration.repository.js";
+import { managedUserOrder } from "../src/managed-user-list.js";
 import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
 import { executeSharedCommand, authorizeSharedPermission } from "../src/shared-user-commands.js";
 import { verifyLegacyPassword } from "../src/legacy-password.js";
@@ -96,6 +97,15 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
   afterAll(async () => {
     try { if (created) await pool.query("DROP DATABASE shared_commands_test"); }
     finally { vi.unstubAllEnvs(); await pool?.end(); }
+  });
+
+  it("ranks only the matching text identity and real roles in shared management reads", async () => {
+    const order = managedUserOrder({ page: 1, pageSize: 6, sort: "roles", order: "desc" }, "legacy");
+    const ids = async () => (await read("SELECT u.id FROM user u WHERE u.id BETWEEN 1 AND 6 ORDER BY " + order)).map(row => row.id);
+    await conn.query("INSERT INTO auth_assignment(user_id,item_name) VALUES ('04','root'),('5e0','admin')");
+    expect(await ids()).toEqual([1, 2, 3, 6, 5, 4]);
+    await conn.query("UPDATE auth_item SET type=2 WHERE name='manager'");
+    expect(await ids()).toEqual([1, 2, 6, 5, 4, 3]);
   });
 
   it("A01 updates only the caller, preserves balances and creates no duplicate profile", async () => {

@@ -479,13 +479,10 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     const { page, pageSize, totalPages } = pagination;
     if (page > totalPages) return { users: [], ...pagination };
     const offset = (page - 1) * pageSize;
-    const roleSort = input.sort === "roles";
     const rows = await this.query<RowDataPacket[]>(
       `SELECT u.id
          FROM user u
-         ${roleSort ? "LEFT JOIN auth_assignment aa ON aa.user_id = u.id" : ""}
          ${whereSql}
-         ${roleSort ? "GROUP BY u.id" : ""}
         ORDER BY ${managedUserOrder(input, "legacy")}
         LIMIT ${pageSize} OFFSET ${offset}`,
       params

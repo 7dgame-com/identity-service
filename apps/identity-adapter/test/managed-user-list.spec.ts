@@ -28,6 +28,9 @@ describe.each(["legacy", "identity"] as const)("%s managed user list", (source) 
         const suffix = id + " " + direction + " LIMIT 17 OFFSET 17";
         if (sort === "roles" && source === "legacy") {
           expect(sql).toContain("MAX(CASE aa.item_name");
+          expect(sql).toMatch(/JOIN auth_item .*type\s*=\s*1/);
+          expect(sql).toMatch(/aa\.user_id\s*=\s*CAST\(u\.id AS CHAR CHARACTER SET ascii\)/);
+          expect(sql).not.toContain("GROUP BY u.id");
           expect(sql.endsWith(" " + direction + ", " + suffix)).toBe(true);
         } else if (["id", "unlisted", "roles"].includes(sort)) {
           expect(sql.endsWith("ORDER BY " + suffix)).toBe(true);
