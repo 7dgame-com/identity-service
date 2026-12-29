@@ -11,6 +11,7 @@ import { z } from "zod";
 import { loadConfig } from "./config.js";
 import { decideIamAuthorization, decideIamAuthzRead, iamAuthzReadiness } from "./iam-authz-read-control.js";
 import { IamReconciliationItemInput, IamReconciliationRunRow, IamRepository } from "./iam.repository.js";
+import { reconciliationCounts, reconciliationPassed } from "./iam-reconciliation-result.js";
 import { calculateEffectivePermissions, createIamPermissionPolicySnapshot } from "./iam-permission-model.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
@@ -562,7 +563,8 @@ export class IamService implements OnApplicationBootstrap {
 
     const items = await this.collectReconciliationItems(runKey, users, scopes);
     const summary = summarizeItems(items);
-    const mismatchCount = items.filter((item) => item.severity !== "info").length;
+    const counts = reconciliationCounts(summary);
+    const { mismatchCount } = counts;
 
     if (!dryRun) {
       try {
@@ -615,11 +617,7 @@ export class IamService implements OnApplicationBootstrap {
       scopes,
       summary: {
         sampledUsers: users.length,
-        mismatchCount,
-        p0Count: summary.p0,
-        p1Count: summary.p1,
-        p2Count: summary.p2,
-        infoCount: summary.info,
+        ...counts,
         shadowWriteCount
       },
       batch,
@@ -635,27 +633,20 @@ export class IamService implements OnApplicationBootstrap {
 
   async reconciliationReport(runKey: string) {
     this.assertConfiguredForReport();
-    const run = await this.repository.getReconciliationRun(runKey);
-    if (!run) {
+    const report = await this.repository.readReconciliationReport(runKey);
+    if (!report) {
       throw new NotFoundException({
         code: "IAM_RECONCILIATION_RUN_NOT_FOUND",
         message: "IAM reconciliation run was not found."
       });
     }
 
-    const items = await this.repository.listReconciliationItems(runKey);
-    const summary = summarizeItems(items);
+    const { run, items, summary } = report;
     return {
       run,
-      summary: {
-        mismatchCount: items.filter((item) => item.severity !== "info").length,
-        p0Count: summary.p0,
-        p1Count: summary.p1,
-        p2Count: summary.p2,
-        infoCount: summary.info
-      },
+      summary: reconciliationCounts(summary ?? { p0: 0, p1: 0, p2: 0, info: 0 }),
       safetyGate: {
-        passed: summary.p0 === 0 && summary.p1 === 0,
+        passed: reconciliationPassed(run, summary),
         p0BlocksCutover: true,
         p1BlocksCutover: true
       },
@@ -666,11 +657,10 @@ export class IamService implements OnApplicationBootstrap {
   async reconciliationStatus() {
     const { iam, usageBilling } = this.config;
     const diagnostics = await this.repository.diagnostics();
-    const recentRuns = this.repository.isConfigured() ? await this.repository.listRecentReconciliationRuns(10) : [];
+    const { runs: recentRuns, summary: lastSucceededSummary } = this.repository.isConfigured()
+      ? await this.repository.readReconciliationHistory()
+      : { runs: [], summary: null };
     const lastSucceededRun = recentRuns.find((run) => run.status === "succeeded") ?? null;
-    const lastSucceededSummary = lastSucceededRun
-      ? await this.repository.summarizeReconciliationItems(lastSucceededRun.runKey)
-      : null;
     const tables = diagnostics.tables && typeof diagnostics.tables === "object" ? (diagnostics.tables as Record<string, unknown>) : {};
     const requiredTables = [
       "identity_users",
@@ -714,10 +704,10 @@ export class IamService implements OnApplicationBootstrap {
     if (!lastSucceededRun) {
       blockers.push("no_succeeded_reconciliation_baseline");
     }
-    if (lastSucceededRun && lastSucceededRun.p0Count > 0) {
+    if (lastSucceededRun && (lastSucceededRun.p0Count > 0 || (lastSucceededSummary?.p0 ?? 0) > 0)) {
       blockers.push("p0_mismatches_block_cutover");
     }
-    if (lastSucceededRun && lastSucceededRun.p1Count > 0) {
+    if (lastSucceededRun && (lastSucceededRun.p1Count > 0 || (lastSucceededSummary?.p1 ?? 0) > 0)) {
       blockers.push("p1_mismatches_block_cutover");
     }
 
@@ -730,7 +720,7 @@ export class IamService implements OnApplicationBootstrap {
       this.legacyReader.isConfigured() &&
       schemaReady;
     const canApplyShadow = canRunDryRun && iam.reconciliationEnabled && writeModesDisabled;
-    const baselinePassed = Boolean(lastSucceededRun && lastSucceededRun.p0Count === 0 && lastSucceededRun.p1Count === 0);
+    const baselinePassed = Boolean(lastSucceededRun && reconciliationPassed(lastSucceededRun, lastSucceededSummary));
 
     return {
       stage: "7",
@@ -762,9 +752,9 @@ export class IamService implements OnApplicationBootstrap {
       },
       blockers,
       lastSucceededRun: lastSucceededRun
-        ? this.reconciliationRunStatus(lastSucceededRun, lastSucceededSummary ?? undefined)
+        ? this.reconciliationRunStatus(lastSucceededRun, lastSucceededSummary, true)
         : null,
-      recentRuns: recentRuns.map((run) => this.reconciliationRunStatus(run)),
+      recentRuns: recentRuns.map((run) => this.reconciliationRunStatus(run, run === lastSucceededRun ? lastSucceededSummary : undefined)),
       nextRecommendedAction: nextRecommendedAction(blockers, canApplyShadow)
     };
   }
@@ -1244,7 +1234,11 @@ export class IamService implements OnApplicationBootstrap {
     };
   }
 
-  private reconciliationRunStatus(run: IamReconciliationRunRow, severitySummary?: ReturnType<typeof summarizeItems>) {
+  private reconciliationRunStatus(
+    run: IamReconciliationRunRow,
+    severitySummary?: ReturnType<typeof summarizeItems> | null,
+    includeCounts = false
+  ) {
     return {
       runKey: run.runKey,
       scope: run.scope,
@@ -1256,9 +1250,9 @@ export class IamService implements OnApplicationBootstrap {
       mismatchCount: run.mismatchCount,
       p0Count: run.p0Count,
       p1Count: run.p1Count,
-      p2Count: severitySummary?.p2,
-      infoCount: severitySummary?.info,
-      safetyGatePassed: run.status === "succeeded" && run.p0Count === 0 && run.p1Count === 0,
+      p2Count: includeCounts ? severitySummary?.p2 : undefined,
+      infoCount: includeCounts ? severitySummary?.info : undefined,
+      safetyGatePassed: reconciliationPassed(run, severitySummary),
       metadata: run.metadata
     };
   }

@@ -1,7 +1,7 @@
 import { schemaInitializer } from "./schema-initializer.js";
 import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
-import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
 import { withMysqlTransaction } from "./mysql-transaction.js";
@@ -897,11 +897,32 @@ export class IamRepository implements OnModuleDestroy {
     );
   }
 
-  async getReconciliationRun(runKey: string): Promise<IamReconciliationRunRow | null> {
-    if (!(await this.tableExists("iam_reconciliation_runs"))) {
-      return null;
-    }
+  // A run key can be used again. Read the run, complete counts and bounded
+  // display sample in one snapshot, even if a rerun starts between queries.
+  async readReconciliationReport(runKey: string) {
+    if (!await this.tableExists("iam_reconciliation_runs")) return null;
+    const hasItems = await this.tableExists("iam_reconciliation_items");
+    return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
+      const run = await this.getReconciliationRun(runKey, connection);
+      if (!run) return null;
+      const items = hasItems ? await this.listReconciliationItems(runKey, connection) : [];
+      const summary = hasItems ? await this.readSeverityCounts(runKey, connection) : null;
+      return { run, items, summary };
+    }, { mode: "snapshot" });
+  }
 
+  async readReconciliationHistory() {
+    if (!await this.tableExists("iam_reconciliation_runs")) return { runs: [], summary: null };
+    const hasItems = await this.tableExists("iam_reconciliation_items");
+    return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
+      const runs = await this.listRecentReconciliationRuns(connection);
+      const last = runs.find(run => run.status === "succeeded");
+      const summary = last && hasItems ? await this.readSeverityCounts(last.runKey, connection) : null;
+      return { runs, summary };
+    }, { mode: "snapshot" });
+  }
+
+  private async getReconciliationRun(runKey: string, connection: PoolConnection): Promise<IamReconciliationRunRow | null> {
     const rows = await this.query<RowDataPacket[]>(
       `SELECT run_key AS runKey,
               scope,
@@ -917,18 +938,13 @@ export class IamRepository implements OnModuleDestroy {
          FROM iam_reconciliation_runs
         WHERE run_key = ?
         LIMIT 1`,
-      [runKey]
+      [runKey], connection
     );
 
     return rows[0] ? normalizeReconciliationRun(rows[0]) : null;
   }
 
-  async listRecentReconciliationRuns(limit = 10): Promise<IamReconciliationRunRow[]> {
-    if (!(await this.tableExists("iam_reconciliation_runs"))) {
-      return [];
-    }
-
-    const safeLimit = Math.max(1, Math.min(limit, 50));
+  private async listRecentReconciliationRuns(connection: PoolConnection): Promise<IamReconciliationRunRow[]> {
     const rows = await this.query<RowDataPacket[]>(
       `SELECT run_key AS runKey,
               scope,
@@ -943,18 +959,14 @@ export class IamRepository implements OnModuleDestroy {
               metadata
          FROM iam_reconciliation_runs
         ORDER BY started_at DESC, id DESC
-        LIMIT ${safeLimit}`
+        LIMIT 10`,
+      [], connection
     );
 
     return rows.map(normalizeReconciliationRun);
   }
 
-  async listReconciliationItems(runKey: string, limit = 200): Promise<IamReconciliationItemRow[]> {
-    if (!(await this.tableExists("iam_reconciliation_items"))) {
-      return [];
-    }
-
-    const safeLimit = Math.max(1, Math.min(limit, 1000));
+  private async listReconciliationItems(runKey: string, connection: PoolConnection): Promise<IamReconciliationItemRow[]> {
     const rows = await this.query<RowDataPacket[]>(
       `SELECT run_key AS runKey,
               scope,
@@ -972,24 +984,20 @@ export class IamRepository implements OnModuleDestroy {
          FROM iam_reconciliation_items
         WHERE run_key = ?
         ORDER BY id ASC
-        LIMIT ${safeLimit}`,
-      [runKey]
+        LIMIT 200`,
+      [runKey], connection
     );
 
     return rows.map(normalizeReconciliationItem);
   }
 
-  async summarizeReconciliationItems(runKey: string): Promise<IamReconciliationSeveritySummary> {
-    if (!(await this.tableExists("iam_reconciliation_items"))) {
-      return { p0: 0, p1: 0, p2: 0, info: 0 };
-    }
-
+  private async readSeverityCounts(runKey: string, connection: PoolConnection): Promise<IamReconciliationSeveritySummary> {
     const rows = await this.query<RowDataPacket[]>(
       `SELECT severity, COUNT(*) AS count
          FROM iam_reconciliation_items
         WHERE run_key = ?
         GROUP BY severity`,
-      [runKey]
+      [runKey], connection
     );
     const summary: IamReconciliationSeveritySummary = { p0: 0, p1: 0, p2: 0, info: 0 };
     for (const row of rows) {
@@ -1250,13 +1258,15 @@ export class IamRepository implements OnModuleDestroy {
     return rows.length > 0;
   }
 
-  private async query<T extends RowDataPacket[]>(sql: string, params: unknown[] = []): Promise<T> {
+  private async query<T extends RowDataPacket[]>(
+    sql: string, params: unknown[] = [], connection: PoolConnection | Pool | null = this.pool
+  ): Promise<T> {
     assertReadonlySql(sql);
-    if (!this.pool) {
+    if (!connection) {
       return [] as unknown as T;
     }
 
-    const [rows] = await this.pool.query<T>(sql, params);
+    const [rows] = await connection.query<T>(sql, params);
     return rows;
   }
 }

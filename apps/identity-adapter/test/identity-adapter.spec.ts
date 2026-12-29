@@ -1033,16 +1033,17 @@ class FakeIamRepository {
     });
   }
 
-  async getReconciliationRun(runKey: string) {
-    return this.runs.get(runKey) ?? null;
+  async readReconciliationReport(runKey: string) {
+    const run = this.runs.get(runKey);
+    if (!run) return null;
+    const items = (this.items.get(runKey) ?? []).slice(0, 200);
+    return { run, items, summary: await this.summarizeReconciliationItems(runKey) };
   }
 
-  async listRecentReconciliationRuns(limit = 10) {
-    return [...this.runs.values()].slice(-limit).reverse();
-  }
-
-  async listReconciliationItems(runKey: string) {
-    return this.items.get(runKey) ?? [];
+  async readReconciliationHistory() {
+    const runs = [...this.runs.values()].slice(-10).reverse();
+    const last = runs.find(run => run.status === "succeeded");
+    return { runs, summary: last ? await this.summarizeReconciliationItems(last.runKey) : null };
   }
 
   async summarizeReconciliationItems(runKey: string) {
@@ -12117,6 +12118,38 @@ describe("identity-adapter IAM reconciliation API", () => {
   afterEach(async () => {
     process.env = { ...originalEnv };
     await app?.close();
+  });
+
+  it("summarizes the complete reconciliation while returning only the first 200 findings", async () => {
+    await createApp();
+    const runKey = "iam-full-report";
+    iamRepository.runs.set(runKey, { runKey, status: "succeeded", p0Count: 1, p1Count: 2, mismatchCount: 4 });
+    const grades = [...Array(200).fill("info"), "p0", "p1", "p2", "p1", "info"];
+    iamRepository.items.set(runKey, grades.map((severity, i) => ({ runKey, severity, fieldPath: String(i) })));
+
+    const report = await request(app.getHttpServer())
+      .get("/internal/iam/reconciliation/runs/" + runKey)
+      .set("x-identity-internal-token", "iam-test-token")
+      .expect(200);
+
+    expect(report.body.data.items).toHaveLength(200);
+    expect(report.body.data.items[199].fieldPath).toBe("199");
+    expect(report.body.data.summary).toEqual({
+      mismatchCount: 4, p0Count: 1, p1Count: 2, p2Count: 1, infoCount: 201
+    });
+    expect(report.body.data.safetyGate.passed).toBe(false);
+  });
+
+  it.each(["running", "failed", "succeeded"])("does not clear an incomplete or inconsistent %s report", async status => {
+    await createApp();
+    const runKey = "iam-run-" + status;
+    const blocked = status === "succeeded" ? 1 : 0;
+    iamRepository.runs.set(runKey, { runKey, status, p0Count: blocked, p1Count: 0, mismatchCount: blocked });
+    const report = await request(app.getHttpServer())
+      .get("/internal/iam/reconciliation/runs/" + runKey)
+      .set("x-identity-internal-token", "iam-test-token")
+      .expect(200);
+    expect(report.body.data.safetyGate.passed).toBe(false);
   });
 
   it("allows dry-run reconciliation while writes are disabled", async () => {
