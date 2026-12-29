@@ -481,20 +481,30 @@ export class PluginUserWriteService {
         legacyStatus: legacyResponse.status,
         legacyBody: legacyResponse.body
       });
-      if (identityPlan.writes.length === 0 && identityPlan.skippedReason !== "role-permission-owner-retained") {
+      for (const write of identityPlan.writes) {
+        await this.iamRepository.upsertIdentityUserShadow(write, {
+          plugin: {
+            status: write.status,
+            metadata: { source: "plugin-user-dual-write", route: plan.route }
+          }
+        });
+      }
+
+      if (identityPlan.skippedReason && identityPlan.skippedReason !== "role-permission-owner-retained") {
         await this.operations.update({
           operationKey: plan.operationKey,
           status: "legacy_completed",
           legacyStatus: String(legacyResponse.status),
-          identityStatus: `skipped:${identityPlan.skippedReason ?? "identity-shadow-plan-empty"}`,
+          identityStatus: `skipped:${identityPlan.skippedReason}`,
           compensationStatus: "required",
           errorCode: "IdentityShadowPlanSkipped",
           metadata: {
             ...operationMetadata,
             ...responseReplay,
+            identityShadow: { writeCount: identityPlan.writes.length, skippedReason: identityPlan.skippedReason },
             ...pluginUserWriteCompensationMetadata({
               phase: "identity",
-              reason: identityPlan.skippedReason ?? "identity-shadow-plan-empty",
+              reason: identityPlan.skippedReason,
               errorCode: "IdentityShadowPlanSkipped",
               legacyStatus: legacyResponse.status,
               identityStatus: "skipped",
@@ -510,15 +520,6 @@ export class PluginUserWriteService {
           ...legacyResponse,
           mode: "dual-write"
         };
-      }
-
-      for (const write of identityPlan.writes) {
-        await this.iamRepository.upsertIdentityUserShadow(write, {
-          plugin: {
-            status: write.status,
-            metadata: { source: "plugin-user-dual-write", route: plan.route }
-          }
-        });
       }
 
       await this.operations.update({

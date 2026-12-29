@@ -7118,6 +7118,30 @@ describe("identity-adapter plugin user write legacy-proxy API", () => {
     }
   });
 
+  it("forwards incomplete batch receipts while marking only confirmed shadow writes", async () => {
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_ROLLOUT_MODE = "full";
+    const operations = new FakePluginUserWriteOperationRepository();
+    const repository = new FakeIamRepository();
+    app = await createLifecycleTestApp(operations, repository);
+    const response = { code: 0, data: { success: 2, results: [
+      { index: 0, success: true, username: "one" },
+      { index: 1, success: true, username: "two", id: 92 }
+    ] } };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(response)));
+    await request(app.getHttpServer()).post("/v1/plugin-user/batch-create-users")
+      .send({ users: [{ username: "one", id: 24, password: "fixture-secret" }, { username: "two" }] })
+      .expect(200, response);
+    expect(repository.identityShadowWrites.map(row => row.legacyUserId)).toEqual([92]);
+    const operation = await operations.findByOperationKey(operations.inputs[0].operationKey);
+    expect(operation).toMatchObject({
+      status: "legacy_completed", compensationStatus: "required", errorCode: "IdentityShadowPlanSkipped",
+      metadata: { identityShadow: { writeCount: 1 }, compensation: { reason: "legacy-batch-incomplete" } }
+    });
+    expect(JSON.stringify(operation)).not.toContain("fixture-secret");
+  });
+
   it("does not blank identity shadow user fields or list tombstones after dual-write delete", async () => {
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
