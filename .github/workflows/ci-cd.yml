@@ -113,7 +113,12 @@ jobs:
           IDENTITY_DB_NAME: xrugc_identity_test
           IDENTITY_DB_USER: identity_test
           IDENTITY_DB_PASSWORD: identity_test_password
-        run: npm test -- apps/identity-adapter/test/plugin-user-write-operation.mysql.spec.ts apps/identity-adapter/test/iam-organization-write.mysql.spec.ts apps/identity-adapter/test/invitation-write.mysql.spec.ts
+        run: >-
+          npm test --
+          apps/identity-adapter/test/plugin-user-write-operation.mysql.spec.ts
+          apps/identity-adapter/test/iam-organization-write.mysql.spec.ts
+          apps/identity-adapter/test/invitation-write.mysql.spec.ts
+          apps/identity-adapter/test/iam-reconciliation.mysql.spec.ts
 
       - name: Run organization login events MySQL integration tests
         env:

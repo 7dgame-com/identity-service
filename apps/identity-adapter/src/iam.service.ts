@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
   OnApplicationBootstrap,
   ServiceUnavailableException,
@@ -545,67 +546,42 @@ export class IamService implements OnApplicationBootstrap {
     const users = await this.loadReconciliationUsers(input, limit);
     const batch = this.reconciliationBatchMetadata(input, users, limit);
     const mode = dryRun ? "dry-run" : "shadow";
-    const runScope = scopes.join(",");
+    const audit = { dryRun, applyShadow, scopes, limit, batch };
+    const attempt = dryRun ? null : await this.repository.createReconciliationRun({
+      runKey,
+      scope: scopes.join(","),
+      mode,
+      metadata: this.runMetadata({ ...audit, userCount: users.length })
+    });
 
-    if (!dryRun) {
-      await this.repository.createReconciliationRun({
-        runKey,
-        scope: runScope,
-        mode,
-        metadata: this.runMetadata({ dryRun, applyShadow, scopes, limit, userCount: users.length, batch })
-      });
-    }
+    const progress = { shadowWriteCount: 0 };
+    let stage = "shadow";
+    let items: IamReconciliationItemInput[] = [];
+    let counts = reconciliationCounts(summarizeItems(items));
+    const finish = (status: "succeeded" | "failed", details: Record<string, unknown>) => {
+      if (!attempt) return;
+      return this.repository.finishReconciliationRun({
+        runKey, status, sampleCount: users.length,
+        mismatchCount: counts.mismatchCount, p0Count: counts.p0Count, p1Count: counts.p1Count,
+        metadata: this.runMetadata({ ...audit, ...progress, ...details })
+      }, attempt, status === "succeeded" ? items : []);
+    };
 
-    let shadowWriteCount = 0;
-    if (!dryRun && applyShadow) {
-      shadowWriteCount = await this.applyShadow(users, scopes);
-    }
-
-    const items = await this.collectReconciliationItems(runKey, users, scopes);
-    const summary = summarizeItems(items);
-    const counts = reconciliationCounts(summary);
-    const { mismatchCount } = counts;
-
-    if (!dryRun) {
+    try {
+      if (!dryRun && applyShadow) await this.applyShadow(users, scopes, progress);
+      stage = "comparison";
+      items = await this.collectReconciliationItems(runKey, users, scopes);
+      counts = reconciliationCounts(summarizeItems(items));
+      stage = "result";
+      await finish("succeeded", { safetyGatePassed: counts.p0Count === 0 && counts.p1Count === 0 });
+    } catch (error) {
       try {
-        await this.repository.insertReconciliationItems(items);
-        await this.repository.finishReconciliationRun({
-          runKey,
-          status: "succeeded",
-          sampleCount: users.length,
-          mismatchCount,
-          p0Count: summary.p0,
-          p1Count: summary.p1,
-          metadata: this.runMetadata({
-            dryRun,
-            applyShadow,
-            scopes,
-            limit,
-            batch,
-            shadowWriteCount,
-            safetyGatePassed: summary.p0 === 0 && summary.p1 === 0
-          })
-        });
-      } catch (error) {
-        await this.repository.finishReconciliationRun({
-          runKey,
-          status: "failed",
-          sampleCount: users.length,
-          mismatchCount,
-          p0Count: summary.p0,
-          p1Count: summary.p1,
-          metadata: this.runMetadata({
-            dryRun,
-            applyShadow,
-            scopes,
-            limit,
-            batch,
-            shadowWriteCount,
-            error: error instanceof Error ? error.message : "unknown error"
-          })
-        });
-        throw error;
+        await finish("failed", { error: stage + "_failed" });
+      } catch {
+        // Neither a private SQL message nor the caller's data belongs in the report.
+        Logger.error("Unable to mark IAM reconciliation as failed", IamService.name);
       }
+      throw error;
     }
 
     return {
@@ -618,11 +594,11 @@ export class IamService implements OnApplicationBootstrap {
       summary: {
         sampledUsers: users.length,
         ...counts,
-        shadowWriteCount
+        ...progress
       },
       batch,
       safetyGate: {
-        passed: summary.p0 === 0 && summary.p1 === 0,
+        passed: counts.p0Count === 0 && counts.p1Count === 0,
         p0BlocksCutover: true,
         p1BlocksCutover: true
       },
@@ -951,8 +927,11 @@ export class IamService implements OnApplicationBootstrap {
     });
   }
 
-  private async applyShadow(users: LegacyUserReadModel[], scopes: IamReconciliationScope[]): Promise<number> {
-    let writes = 0;
+  private async applyShadow(
+    users: LegacyUserReadModel[],
+    scopes: IamReconciliationScope[],
+    progress: { shadowWriteCount: number }
+  ): Promise<void> {
     for (const user of users) {
       const identityUserId = identityUserIdForLegacy(user.id);
 
@@ -972,11 +951,11 @@ export class IamService implements OnApplicationBootstrap {
             legacyUserInfo: user.userInfo
           })
         });
-        writes += 1;
+        progress.shadowWriteCount += 1;
       }
 
       if (scopes.includes("role")) {
-        writes += await this.repository.replaceRoleAssignmentsShadow(
+        progress.shadowWriteCount += await this.repository.replaceRoleAssignmentsShadow(
           user.id,
           user.roles.map((roleName) => ({
             identityUserId,
@@ -988,7 +967,7 @@ export class IamService implements OnApplicationBootstrap {
       }
 
       if (scopes.includes("organization")) {
-        writes += await this.repository.replaceOrganizationMembershipsShadow(
+        progress.shadowWriteCount += await this.repository.replaceOrganizationMembershipsShadow(
           user.id,
           user.organizations.map((organization) => ({
             identityUserId,
@@ -1015,11 +994,9 @@ export class IamService implements OnApplicationBootstrap {
             pluginIdentity: "legacy-compatible"
           })
         });
-        writes += 1;
+        progress.shadowWriteCount += 1;
       }
     }
-
-    return writes;
   }
 
   private async collectReconciliationItems(

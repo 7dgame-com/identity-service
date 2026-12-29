@@ -1,3 +1,4 @@
+import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
@@ -808,93 +809,20 @@ export class IamRepository implements OnModuleDestroy {
     }));
   }
 
-  async createReconciliationRun(input: IamReconciliationRunInput): Promise<void> {
+  async createReconciliationRun(input: IamReconciliationRunInput): Promise<string> {
     const pool = this.requirePool();
     await this.ensureSchema();
-
-    await pool.execute(
-      `INSERT INTO iam_reconciliation_runs
-        (run_key, scope, mode, status, started_at, metadata)
-       VALUES (?, ?, ?, 'running', ?, ?)
-       ON DUPLICATE KEY UPDATE
-         scope = VALUES(scope),
-         mode = VALUES(mode),
-         status = 'running',
-         started_at = VALUES(started_at),
-         finished_at = NULL,
-         sample_count = 0,
-         mismatch_count = 0,
-         p0_count = 0,
-         p1_count = 0,
-         metadata = VALUES(metadata)`,
-      [input.runKey, input.scope, input.mode, new Date(), JSON.stringify(input.metadata ?? {})]
-    );
-
-    await pool.execute("DELETE FROM iam_reconciliation_items WHERE run_key = ?", [input.runKey]);
+    return startRun(pool, input);
   }
 
-  async insertReconciliationItems(items: IamReconciliationItemInput[]): Promise<number> {
-    if (items.length === 0) {
-      return 0;
-    }
-
+  async finishReconciliationRun(
+    input: IamReconciliationRunFinishInput,
+    attempt: string,
+    items: readonly IamReconciliationItemInput[] = []
+  ): Promise<void> {
     const pool = this.requirePool();
     await this.ensureSchema();
-
-    let affected = 0;
-    for (const item of items) {
-      const [result] = await pool.execute<ResultSetHeader>(
-        `INSERT INTO iam_reconciliation_items
-          (run_key, scope, severity, legacy_subject_type, legacy_subject_id,
-           identity_subject_type, identity_subject_id, field_path, legacy_value_hash,
-           identity_value_hash, message, metadata)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          item.runKey,
-          item.scope,
-          item.severity,
-          item.legacySubjectType,
-          item.legacySubjectId,
-          item.identitySubjectType,
-          item.identitySubjectId,
-          item.fieldPath,
-          item.legacyValueHash,
-          item.identityValueHash,
-          item.message,
-          JSON.stringify(item.metadata ?? {})
-        ]
-      );
-      affected += result.affectedRows;
-    }
-
-    return affected;
-  }
-
-  async finishReconciliationRun(input: IamReconciliationRunFinishInput): Promise<void> {
-    const pool = this.requirePool();
-    await this.ensureSchema();
-
-    await pool.execute(
-      `UPDATE iam_reconciliation_runs
-          SET status = ?,
-              finished_at = ?,
-              sample_count = ?,
-              mismatch_count = ?,
-              p0_count = ?,
-              p1_count = ?,
-              metadata = ?
-        WHERE run_key = ?`,
-      [
-        input.status,
-        new Date(),
-        input.sampleCount,
-        input.mismatchCount,
-        input.p0Count,
-        input.p1Count,
-        JSON.stringify(input.metadata ?? {}),
-        input.runKey
-      ]
-    );
+    return finishRun(pool, input, attempt, items);
   }
 
   // A run key can be used again. Read the run, complete counts and bounded
@@ -1343,7 +1271,7 @@ function normalizeReconciliationRun(row: RowDataPacket): IamReconciliationRunRow
     mismatchCount: Number(row.mismatchCount ?? 0),
     p0Count: Number(row.p0Count ?? 0),
     p1Count: Number(row.p1Count ?? 0),
-    metadata: parseJsonMaybe(row.metadata)
+    metadata: publicRunMetadata(parseJsonMaybe(row.metadata))
   };
 }
 

@@ -960,6 +960,7 @@ class FakeIamRepository {
       metadata: input.metadata
     });
     this.items.set(input.runKey, []);
+    return "test-attempt";
   }
 
   async insertReconciliationItems(items: any[]) {
@@ -982,7 +983,8 @@ class FakeIamRepository {
     p0Count: number;
     p1Count: number;
     metadata: Record<string, unknown>;
-  }) {
+  }, _attempt: string, items: any[] = []) {
+    await this.insertReconciliationItems(items);
     const current = this.runs.get(input.runKey);
     this.runs.set(input.runKey, {
       ...current,
