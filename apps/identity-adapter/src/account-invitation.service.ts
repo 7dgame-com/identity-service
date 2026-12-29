@@ -1,7 +1,7 @@
-import { randomBytes } from "node:crypto";
 import { HttpException, Inject, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
+import { allocateInvitation } from "./invitation-claim.js";
 import { invitationNumber, invitationQuota, invitationTtl } from "./invitation-input.js";
 import { IdentityInvitation, InvitationIdentityRepository } from "./invitation-identity.repository.js";
 import { InvitationLegacyRedisRepository } from "./invitation-legacy-redis.repository.js";
@@ -179,7 +179,6 @@ export class AccountInvitationService {
     const now = Math.floor(Date.now() / 1000);
     const ttl = invitationTtl(parsed.expiresIn, now);
     const invitation = {
-      code: randomInviteCode(),
       quota: parsed.quota,
       remaining: parsed.quota,
       expiresAt: now + ttl,
@@ -189,8 +188,8 @@ export class AccountInvitationService {
       createdAt: now
     };
 
-    const created = await this.identityInvitations.create({
-      inviteCode: invitation.code,
+    const created = await allocateInvitation(code => this.identityInvitations.create({
+      inviteCode: code,
       quota: invitation.quota,
       remaining: invitation.remaining,
       expiresAt: invitation.expiresAt,
@@ -199,8 +198,8 @@ export class AccountInvitationService {
       note: invitation.note,
       legacyCreatedAt: invitation.createdAt,
       source: "identity-service-dual-write"
-    });
-    await this.legacyRedis.create(invitation);
+    }, () => this.legacyRedis.create({ code, ...invitation })));
+    if (!created) throw legacyError(500, 5000, "创建邀请失败");
 
     return {
       code: 0,
@@ -395,10 +394,6 @@ function unauthorized(message: string): UnauthorizedException {
     code: 401,
     message
   });
-}
-
-function randomInviteCode(): string {
-  return randomBytes(4).toString("hex");
 }
 
 function getQueryParam(originalUrl: string | undefined, name: string): string | null {

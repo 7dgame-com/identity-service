@@ -177,19 +177,6 @@ export class RedisClient {
     return Number.isFinite(ttl) ? ttl : null;
   }
 
-  async hmset(key: string, values: Record<string, string>): Promise<void> {
-    const args = Object.entries(values).flatMap(([field, value]) => [field, value]);
-    const result = await this.command("HMSET", key, ...args);
-    if (result !== "OK") {
-      throw new Error("invalid redis HMSET response");
-    }
-  }
-
-  async expire(key: string, seconds: number): Promise<boolean> {
-    const result = await this.command("EXPIRE", key, String(seconds));
-    return Number(result) === 1;
-  }
-
   async del(key: string): Promise<number> {
     const result = await this.command("DEL", key);
     return Number(result);

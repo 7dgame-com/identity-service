@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { allocateInvitation, claimRedisInvitation } from "./invitation-claim.js";
 import type { PoolConnection } from "mysql2/promise";
 import { invitationQuota, invitationTtl } from "./invitation-input.js";
 import { RedisClient } from "./invitation-redis.reader.js";
@@ -34,15 +34,9 @@ export async function sharedInvitation(
     const ttl = invitationTtl(body.expiresIn, createdAt);
     const data = { quota, remaining: quota, expiresAt: createdAt + ttl, creatorId: actorId,
       creatorName: actor.nickname ?? actor.username ?? "", note: typeof body.note === "string" ? body.note : "", createdAt };
-    for (let i = 0; i < 4; i++) {
-      const code = randomBytes(4).toString("hex");
-      const saved = await client.command("EVAL", `
-        if redis.call('EXISTS', KEYS[1]) > 0 then return 0 end
-        redis.call('HSET', KEYS[1], unpack(ARGV,2))
-        return redis.call('EXPIRE', KEYS[1], ARGV[1])`,
-        "1", "invite:" + code, String(ttl), ...Object.entries(data).flat().map(String));
-      if (saved === 1) return { status: 200, body: { code: 0, data: { code, ...data } } };
-    }
+    const code = await allocateInvitation(async candidate =>
+      await claimRedisInvitation(client, { code: candidate, ...data }, ttl) ? candidate : null);
+    if (code) return { status: 200, body: { code: 0, data: { code, ...data } } };
     return { status: 500, body: { code: 5000, message: "创建邀请失败" } };
   } finally {
     client.close();

@@ -2249,7 +2249,8 @@ class FakeInvitationIdentityRepository {
     note: string;
     legacyCreatedAt: number;
     source: string;
-  }) {
+  }, reserve: () => Promise<boolean>) {
+    if (this.rows.has(input.inviteCode) || !await reserve()) return null;
     const row: IdentityInvitation = {
       inviteCode: input.inviteCode,
       quota: input.quota,
@@ -2331,8 +2332,10 @@ class FakeInvitationLegacyRedisRepository {
     note: string;
     createdAt: number;
   }) {
+    if (this.rows.has(input.code)) return false;
     this.created.push(input);
     this.rows.set(input.code, input);
+    return true;
   }
 
   async exists(code: string) {
@@ -10248,6 +10251,20 @@ describe("identity-adapter native invitation management API", () => {
       creatorName: "guanfei",
       note: "internal"
     });
+  });
+
+  it("retries only confirmed invitation collisions and never exposes a rejected code", async () => {
+    const login = await loginAs(app!, "guanfei");
+    const reserve = vi.spyOn(legacyRedisRepository, "create").mockResolvedValueOnce(false);
+    const response = await request(app!.getHttpServer())
+      .post("/v1/plugin-user/create-invitation")
+      .set("Authorization", `Bearer ${login.accessToken}`)
+      .send({ quota: 2, note: "reissued" })
+      .expect(200);
+    expect(reserve).toHaveBeenCalledTimes(2);
+    expect(response.body.data.code).toBe(reserve.mock.calls[1][0].code);
+    expect(identityRepository.rows.has(response.body.data.code)).toBe(true);
+    expect(legacyRedisRepository.created).toHaveLength(1);
   });
 
   it("rejects unrepresentable remaining quotas without leaving a dual write", async () => {

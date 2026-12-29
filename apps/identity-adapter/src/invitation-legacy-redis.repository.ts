@@ -1,17 +1,7 @@
 import { Injectable } from "@nestjs/common";
+import { claimRedisInvitation, type InvitationClaim } from "./invitation-claim.js";
 import { loadConfig } from "./config.js";
 import { RedisClient } from "./invitation-redis.reader.js";
-
-export interface InvitationLegacyRedisInput {
-  code: string;
-  quota: number;
-  remaining: number;
-  expiresAt: number;
-  creatorId: number;
-  creatorName: string;
-  note: string;
-  createdAt: number;
-}
 
 @Injectable()
 export class InvitationLegacyRedisRepository {
@@ -21,20 +11,11 @@ export class InvitationLegacyRedisRepository {
     return Boolean(this.config.invitationDiagnostics.redisUrl);
   }
 
-  async create(input: InvitationLegacyRedisInput): Promise<void> {
+  async create(input: InvitationClaim): Promise<boolean> {
     const client = await this.client();
     try {
-      const key = keyForCode(input.code);
-      await client.hmset(key, {
-        quota: String(input.quota),
-        remaining: String(input.remaining),
-        expiresAt: String(input.expiresAt),
-        creatorId: String(input.creatorId),
-        creatorName: input.creatorName,
-        note: input.note,
-        createdAt: String(input.createdAt)
-      });
-      await client.expire(key, Math.max(1, input.expiresAt - Math.floor(Date.now() / 1000)));
+      const ttl = Math.max(1, input.expiresAt - Math.floor(Date.now() / 1000));
+      return await claimRedisInvitation(client, input, ttl);
     } finally {
       client.close();
     }

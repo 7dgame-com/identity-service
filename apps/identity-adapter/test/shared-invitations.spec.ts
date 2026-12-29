@@ -37,3 +37,27 @@ describe("shared invitation parameters", () => {
     expect(command).not.toHaveBeenCalled();
   });
 });
+
+describe("invitation reservation", () => {
+  it("returns the successful code after a confirmed collision", async () => {
+    const { command, create } = authorizedRequest({ quota: 3, expiresIn: 90 });
+    command.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+    const result = await create();
+    expect(command).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ status: 200, body: { data: { code: command.mock.calls[1][3].slice(7) } } });
+  });
+
+  it("reports failure after four confirmed collisions", async () => {
+    const failure = authorizedRequest({ quota: 3 });
+    failure.command.mockResolvedValue(0);
+    expect(await failure.create()).toEqual({ status: 500, body: { code: 5000, message: "创建邀请失败" } });
+    expect(failure.command).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not retry an ambiguous Redis response", async () => {
+    const { command, create } = authorizedRequest({ quota: 1 });
+    command.mockResolvedValue(null);
+    await expect(create()).rejects.toThrow("Invalid invitation storage response");
+    expect(command).toHaveBeenCalledOnce();
+  });
+});

@@ -1,5 +1,5 @@
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
-import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
 import { LegacyRedisInvitation } from "./invitation-redis.reader.js";
@@ -56,6 +56,10 @@ export class InvitationIdentityRepository implements OnModuleDestroy {
 
     const pool = this.requirePool();
     await this.ensureSchema();
+    return this.readCodes(pool, codes);
+  }
+
+  private async readCodes(pool: Pool | PoolConnection, codes: string[]): Promise<IdentityInvitation[]> {
     const placeholders = codes.map(() => "?").join(",");
     const [rows] = await pool.execute<RowDataPacket[]>(
       `SELECT invite_code AS inviteCode,
@@ -102,10 +106,39 @@ export class InvitationIdentityRepository implements OnModuleDestroy {
     return rows.map(normalizeIdentityInvitation);
   }
 
-  async create(input: CreateIdentityInvitationInput): Promise<IdentityInvitation> {
+  // An uncommitted row reserves the unique SQL code while the second store
+  // attempts its conditional write. A conflict in either store leaves no new row.
+  async create(input: CreateIdentityInvitationInput, reserve: () => Promise<boolean>): Promise<IdentityInvitation | null> {
     const pool = this.requirePool();
     await this.ensureSchema();
-    await pool.execute<ResultSetHeader>(
+    const connection = await pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      try {
+        await this.insert(connection, input);
+      } catch (error) {
+        if ((error as { code?: string }).code !== "ER_DUP_ENTRY") throw error;
+        await connection.rollback();
+        return null;
+      }
+      const [created] = await this.readCodes(connection, [input.inviteCode]);
+      if (!created) throw new Error("identity invitation was not created");
+      if (!await reserve()) {
+        await connection.rollback();
+        return null;
+      }
+      await connection.commit();
+      return created;
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
+  private async insert(connection: PoolConnection, input: CreateIdentityInvitationInput): Promise<void> {
+    await connection.execute<ResultSetHeader>(
       `INSERT INTO identity_invitations
         (invite_code, quota, remaining, expires_at, creator_legacy_user_id, creator_name, note, legacy_created_at, status, source, imported_at, last_seen_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -124,13 +157,6 @@ export class InvitationIdentityRepository implements OnModuleDestroy {
         new Date()
       ]
     );
-
-    const created = (await this.findByCodes([input.inviteCode]))[0];
-    if (!created) {
-      throw new Error("identity invitation was not created");
-    }
-
-    return created;
   }
 
   async markDeleted(inviteCode: string): Promise<boolean> {

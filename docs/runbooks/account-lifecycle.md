@@ -310,7 +310,13 @@ Native invitation management covers:
 Expected safety behavior:
 
 - `invitations` reads legacy Redis and returns the old array shape.
-- `create-invitation` writes `identity_invitations` and then legacy Redis.
+- `create-invitation` reserves a unique MySQL row, then claims the legacy
+  Redis key and expiration with a single Lua script. The SQL transaction
+  commits after the claim. A collision rolls back the new row and allows
+  another code, up to four attempts. A transport error stops the request.
+  If the connection fails after Redis accepts a claim or during SQL commit,
+  use the read-only invitation reconciliation report to check both stores
+  before retrying. MySQL and Redis have independent commit boundaries.
 - `delete-invitation` marks `identity_invitations` deleted and deletes legacy Redis.
 - Elevated roles only: `root`, `admin`, `manager`.
 - `invitation-records` is management-only readonly, reads legacy MySQL
