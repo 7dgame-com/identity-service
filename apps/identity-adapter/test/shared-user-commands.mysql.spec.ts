@@ -221,6 +221,42 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT nickname FROM user WHERE username IN ('invalid-name','valid-name','other-invalid')")).toEqual([{ nickname: "🚲" }]);
   });
 
+  it("rejects damaged usernames and emails without changing an existing account", async () => {
+    const fields = "SELECT username,nickname,email,email_verified_at,status,updated_at FROM user WHERE id=4";
+    await conn.query("UPDATE user SET email='kept@example.invalid',email_verified_at=42 WHERE id=4");
+    const before = await read(fields);
+    for (const value of ["\ud800", "a".repeat(256)]) {
+      expect(await command(plugin + "create-user", 2, { username: value, password })).toMatchObject({
+        status: 400, body: { code: 4001, message: "用户名无效" }
+      });
+      expect(await command(plugin + "create-user", 2, { username: "new-name", email: value, password })).toMatchObject({
+        status: 400, body: { code: 4001, message: "邮箱无效" }
+      });
+      expect(await command(plugin + "update-user", 2, { id: 4, nickname: "changed", email: value, status: 0 })).toMatchObject({
+        status: 400, body: { code: 4001, message: "邮箱无效" }
+      });
+    }
+    expect(await read(fields)).toEqual(before);
+    expect(await read("SELECT id FROM user WHERE username='new-name'")).toEqual([]);
+  });
+
+  it("checks the actual username capacity and keeps unrelated batch rows", async () => {
+    expect(await command(plugin + "create-user", 2, { username: "字".repeat(101), password })).toMatchObject({
+      status: 400, body: { code: 4001, message: "用户名无效" }
+    });
+    const base = { password, role: "user" };
+    const result = await command(plugin + "batch-create-users", 2, { users: [
+      { ...base, username: "bad\ud800" }, { ...base, username: "kept-name", email: " kept@example.invalid " },
+      { ...base, username: "third", email: "x".repeat(256) }
+    ] });
+    expect(result).toMatchObject({ status: 200, body: { data: { total: 3, success: 1, failed: 2, results: [
+      { index: 0, success: false, error: "用户名无效" }, { index: 1, success: true }, { index: 2, success: false, error: "邮箱无效" }
+    ] } } });
+    expect(await read("SELECT username,email FROM user WHERE username IN ('kept-name','third')")).toEqual([
+      { username: "kept-name", email: "kept@example.invalid" }
+    ]);
+  });
+
   it("keeps role memberships and permissions on the same snapshot during reconciliation", async () => {
     const reader = new LegacyIdentityReader();
     try {

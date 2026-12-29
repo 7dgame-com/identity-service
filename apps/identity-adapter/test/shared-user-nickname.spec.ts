@@ -5,8 +5,8 @@ import { nicknameValidator } from "../src/shared-user-nickname.js";
 describe("shared nickname storage", () => {
   it("checks the legacy column once per batch and sees a later upgrade", async () => {
     const query = vi.fn()
-      .mockResolvedValueOnce([[{ charset: "utf8mb3" }]])
-      .mockResolvedValueOnce([[{ charset: "utf8mb4" }]]);
+      .mockResolvedValueOnce([[{ charset: "utf8mb3", capacity: 255 }]])
+      .mockResolvedValueOnce([[{ charset: "utf8mb4", capacity: 255 }]]);
     const conn = { query } as unknown as PoolConnection;
     const check = nicknameValidator(conn);
     for (const value of [null, undefined, "", "字".repeat(255)]) expect(await check(value)).toBe(true);

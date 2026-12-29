@@ -1,12 +1,26 @@
 import type { PoolConnection } from "mysql2/promise";
 import { describe, expect, it, vi } from "vitest";
 import { nicknameValidator } from "../src/shared-user-nickname.js";
-import { organizationTitleErrors } from "../src/shared-user-text.js";
+import { accountTextValidator, organizationTitleErrors } from "../src/shared-user-text.js";
+
+it("uses the actual username width and caches each account column independently", async () => {
+  const query = vi.fn().mockResolvedValueOnce([[{ charset: "utf8mb4", capacity: 100 }]])
+    .mockResolvedValueOnce([[{ charset: "utf8mb3", capacity: 255 }]]);
+  const accepts = accountTextValidator({ query } as unknown as PoolConnection);
+  expect(await accepts.username("名".repeat(64))).toBe(true);
+  expect(await accepts.email(null)).toBe(true);
+  expect(query).not.toHaveBeenCalled();
+  expect(await accepts.username("名".repeat(101))).toBe(false);
+  expect(await accepts.username("𠮷".repeat(100))).toBe(true);
+  expect(await accepts.email("𠮷@a")).toBe(false);
+  expect(await accepts.email("📍@b")).toBe(false);
+  expect(query.mock.calls.map(([, params]) => params)).toEqual([["user", "username"], ["user", "email"]]);
+});
 
 describe("organization title storage", () => {
   it("keeps the title column independent from the nickname column", async () => {
-    const query = vi.fn().mockResolvedValueOnce([[{ charset: "utf8mb4" }]])
-      .mockResolvedValueOnce([[{ charset: "utf8mb3" }]]);
+    const query = vi.fn().mockResolvedValueOnce([[{ charset: "utf8mb4", capacity: 255 }]])
+      .mockResolvedValueOnce([[{ charset: "utf8mb3", capacity: 255 }]]);
     const conn = { query } as unknown as PoolConnection;
     const nickname = nicknameValidator(conn);
     expect(await nickname("𠮷")).toBe(true);

@@ -13,8 +13,8 @@ import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLev
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
 import { lockProfile } from "./shared-user-avatars.js";
 import { deleteLockedAccount } from "./shared-user-deletion.js";
-import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
-import { organizationTitleErrors } from "./shared-user-text.js";
+import { validNickname } from "./shared-user-nickname.js";
+import { accountTextValidator, organizationTitleErrors } from "./shared-user-text.js";
 import { validStatus } from "./shared-user-status.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
@@ -167,14 +167,17 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
   const { conn, body, roles } = ctx;
   const ids = await validateOrganizations(conn, body.organization_ids === undefined ? [] : body.organization_ids);
   if (!Array.isArray(ids)) return ids;
+  const accepts = accountTextValidator(conn);
   if (!batch) {
     const username = str(body.username);
     if (!username || !str(body.password)) return invalid("用户名和密码不能为空");
     if (!validStatus(body.status)) return invalid("账号状态无效");
     const errors = passwordErrors(body.password, { username, email: optional(body.email) });
     if (errors.length) return failure(400, 4003, "密码不符合要求", { errors });
+    if (!await accepts.username(username)) return invalid("用户名无效");
     if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) return failure(409, 4002, "用户名已存在");
-    if (!await validNickname(conn, optional(body.nickname))) return invalid("昵称无效");
+    if (!await accepts.nickname(optional(body.nickname))) return invalid("昵称无效");
+    if (!await accepts.email(optional(body.email))) return invalid("邮箱无效");
     try {
       const id = await insertAccount(conn, body, username, "user", ids);
       const user = await lockUser(conn, id);
@@ -187,7 +190,6 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
   }
   if (!Array.isArray(body.users) || !body.users.length || body.users.length > 100) return invalid("用户数组长度必须在 1-100 之间");
   let created = 0;
-  const acceptsNickname = nicknameValidator(conn);
   const results: Body[] = [];
   for (const [index, item] of body.users.entries()) {
     const entry: Body = item && typeof item === "object" && !Array.isArray(item) ? item : {};
@@ -200,8 +202,10 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     else if (!validStatus(entry.status)) reject("账号状态无效");
     else if (!roleLevels.has(role) || role === "root") reject("角色无效或不允许分配 root");
     else if (roleLevels.get(role)! > highestLevel(roles)) reject("不能分配高于自身的角色");
+    else if (!await accepts.username(username)) reject("用户名无效");
     else if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) reject("用户名已存在");
-    else if (!await acceptsNickname(optional(entry.nickname))) reject("昵称无效");
+    else if (!await accepts.nickname(optional(entry.nickname))) reject("昵称无效");
+    else if (!await accepts.email(optional(entry.email))) reject("邮箱无效");
     else {
       const id = await oneRow(conn, () => insertAccount(conn, entry, username, role, ids));
       if (!id) reject("创建用户失败");
@@ -238,7 +242,9 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
     if (value !== target[key]) changes[key] = value;
   }
   if ("email" in changes) changes.email_verified_at = null;
-  if (!await validNickname(conn, changes.nickname)) return invalid("昵称无效");
+  const accepts = accountTextValidator(conn);
+  if (!await accepts.nickname(changes.nickname)) return invalid("昵称无效");
+  if (!await accepts.email(changes.email)) return invalid("邮箱无效");
   if (Object.keys(changes).length) {
     changes.updated_at = now();
     await write(conn, "UPDATE user SET ? WHERE id=?", changes, target.id);
