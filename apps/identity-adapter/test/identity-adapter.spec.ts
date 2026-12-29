@@ -6439,7 +6439,11 @@ describe("identity-adapter IAM role write API", () => {
     expect(iamRepository.subjectAssignments.get(24)).toBeUndefined();
   });
 
-  it("does not sync assignments when a successful HTTP request reports a role rejection", async () => {
+  it.each([
+    { response: { code: 2006, message: "root 用户角色不可修改" }, compensationStatus: "none", errorCode: "LegacyRejected" },
+    { response: { code: 0, data: { id: 25, role: "manager" } }, compensationStatus: "required", errorCode: "LegacyResponseUnconfirmed" },
+    { response: { code: 0, data: { id: 24, user_id: 25 } }, compensationStatus: "required", errorCode: "LegacyResponseUnconfirmed" }
+  ])("does not sync assignments on a role rejection or inconsistent receipt $response", async ({ response, compensationStatus, errorCode }) => {
     const repository = new FakeIamRepository();
     process.env.IDENTITY_IAM_ROLE_WRITE_POLICY_CHECKSUM = await seedRoleWritePolicy(repository);
     process.env.IDENTITY_IAM_ROLE_WRITE_MODE = "dual-write";
@@ -6449,7 +6453,6 @@ describe("identity-adapter IAM role write API", () => {
     const operations = new FakePluginUserWriteOperationRepository();
     app = await createLifecycleTestApp(operations, repository);
     const replace = vi.spyOn(repository, "replaceSubjectAssignments");
-    const response = { code: 2006, message: "root 用户角色不可修改" };
     vi.stubGlobal("fetch", vi.fn(async () => Response.json(response)));
     await request(app.getHttpServer()).post("/v1/plugin-user/change-role")
       .set("Authorization", `Bearer ${roleWriteAccessToken()}`)
@@ -6457,7 +6460,7 @@ describe("identity-adapter IAM role write API", () => {
       .send({ id: 24, role: "manager" }).expect(200, response);
     expect(replace).not.toHaveBeenCalled();
     expect(await operations.findByOperationKey(operations.inputs[0]!.operationKey)).toMatchObject({
-      status: "failed", legacyStatus: "200", identityStatus: "skipped", compensationStatus: "none", errorCode: "LegacyRejected"
+      status: "failed", legacyStatus: "200", identityStatus: "skipped", compensationStatus, errorCode
     });
   });
 

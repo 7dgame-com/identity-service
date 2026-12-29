@@ -1,5 +1,5 @@
 import type { PluginUserWriteRoute } from "./plugin-user-write-operation.repository.js";
-import { hasUserReceipt } from "./plugin-user-receipts.js";
+import { hasUserReceipt, receiptMatchesTarget } from "./plugin-user-receipts.js";
 import { writeCompensationMetadata, writeResponseReplayMetadata } from "./write-operation-evidence.js";
 
 type Route = PluginUserWriteRoute | "update-profile";
@@ -39,14 +39,16 @@ function confirmed(route: Route, { status, body }: Reply): boolean {
 
 // A malformed or pending reply is not proof that the upstream write failed.
 // Flag it for reconciliation without retrying a mutation or retaining raw text.
-export function legacyWriteIssue(route: Route, reply: Reply) {
+export function legacyWriteIssue(route: Route, reply: Reply, targetId: number | null) {
   const rejected = legacyWriteRejected(reply);
-  if (!rejected && confirmed(route, reply)) return null;
+  const mismatch = targetId !== null && route !== "create-user" && route !== "batch-create-users" &&
+    !receiptMatchesTarget(reply.body, targetId);
+  if (!rejected && !mismatch && confirmed(route, reply)) return null;
   const errorCode = rejected ? "LegacyRejected" : "LegacyResponseUnconfirmed";
   const metadata = rejected
-    ? (route === "update-profile" ? {} : writeResponseReplayMetadata(reply))
+    ? (route === "update-profile" || mismatch ? {} : writeResponseReplayMetadata(reply))
     : writeCompensationMetadata({
-        phase: "legacy", reason: "unconfirmed-legacy-response", errorCode,
+        phase: "legacy", reason: mismatch ? "legacy-response-target-mismatch" : "unconfirmed-legacy-response", errorCode,
         legacyStatus: reply.status, identityStatus: "skipped"
       });
   return {

@@ -62,6 +62,21 @@ describe("dual-write profile payloads", () => {
     expect(JSON.stringify(update.mock.calls)).not.toContain("private-value");
   });
 
+  it.each([{ id: 8 }, { user_id: "8" }, { id: 7, legacyUserId: 8 }, { id: null }])(
+    "does not confirm the caller's profile from a conflicting receipt %j", async target => {
+      const { submit, update, write, fetchMock } = fixture();
+      const body = { success: true, data: { ...target, nickname: "different-subject" } };
+      fetchMock.mockResolvedValueOnce(Response.json(body));
+      expect(await submit({ nickname: "mine" })).toEqual({ status: 200, body, mode: "dual-write" });
+      expect(write).not.toHaveBeenCalled();
+      expect(update.mock.calls[0][0]).toMatchObject({
+        status: "failed", identityStatus: "skipped", compensationStatus: "required",
+        metadata: { compensation: { reason: "legacy-response-target-mismatch" } }
+      });
+      expect(JSON.stringify(update.mock.calls)).not.toContain("different-subject");
+    }
+  );
+
   it("distinguishes a profile HTTP rejection from an unavailable upstream", async () => {
     const { submit, write, update } = fixture(403);
     await expect(submit({ nickname: "no change" })).rejects.toMatchObject({ status: 403, response: { success: false } });

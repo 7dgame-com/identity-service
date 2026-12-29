@@ -573,7 +573,7 @@ export class ProfileWriteService {
       throw error;
     }
 
-    const issue = legacyWriteIssue("update-profile", legacyResponse);
+    const issue = legacyWriteIssue("update-profile", legacyResponse, plan.legacyUserId);
     if (issue) {
       await this.operations.update({
         operationKey: plan.operationKey,

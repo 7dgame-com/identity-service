@@ -1066,7 +1066,7 @@ export class IamRoleWriteService {
       throw error;
     }
 
-    const issue = legacyWriteIssue(plan.route, legacyResponse);
+    const issue = legacyWriteIssue(plan.route, legacyResponse, plan.legacyUserId);
     if (issue) {
       await this.operations.update({
         operationKey: plan.operationKey,

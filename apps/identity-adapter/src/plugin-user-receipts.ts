@@ -56,6 +56,13 @@ export function hasUserReceipt(reply: unknown, batch: boolean): boolean {
   return batch ? Array.isArray(records(data) ?? records(envelope)) : !!userId(data);
 }
 
+// Legacy acknowledgements can omit the target. When present, all aliases
+// in the account row must agree with the one account being modified.
+export function receiptMatchesTarget(reply: unknown, expected: number): boolean {
+  const id = userId(fields(fields(reply).data));
+  return id === undefined || id === expected;
+}
+
 function matchBatch(body: Fields, data: Fields, envelope: Fields): Match {
   const users = Array.isArray(body.users) ? body.users.map(fields) : [];
   const replies = records(data) ?? records(envelope);
