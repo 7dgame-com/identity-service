@@ -31,7 +31,9 @@ export class InvitationRedisReader {
     return Boolean(this.config.invitationDiagnostics.redisUrl);
   }
 
-  async scanInvitations(code?: string | null): Promise<LegacyRedisInvitationScan> {
+  async scanInvitations(
+    code?: string | null, purpose: "inspection" | "management" = "inspection"
+  ): Promise<LegacyRedisInvitationScan> {
     if (!this.config.invitationDiagnostics.redisUrl) {
       return {
         configured: false,
@@ -64,41 +66,44 @@ export class InvitationRedisReader {
         };
       }
 
-      return await this.scanAll(client);
+      // Diagnostics and imports expose truncation. The management endpoint
+      // returns a plain array and must not silently omit active codes.
+      const limit = purpose === "management" ? Infinity : this.config.invitationDiagnostics.maxKeys;
+      return await this.scanAll(client, limit);
     } finally {
       client.close();
     }
   }
 
-  private async scanAll(client: RedisClient): Promise<LegacyRedisInvitationScan> {
+  private async scanAll(client: RedisClient, maxKeys: number): Promise<LegacyRedisInvitationScan> {
     let cursor = "0";
-    const invitations: LegacyRedisInvitation[] = [];
-    let scannedKeys = 0;
+    const keys = new Set<string>();
     let truncated = false;
     const scanCount = this.config.invitationDiagnostics.scanCount;
-    const maxKeys = this.config.invitationDiagnostics.maxKeys;
 
     do {
       const result = await client.scan(cursor, "invite:*", scanCount);
       cursor = result.cursor;
       for (const key of result.keys) {
-        if (scannedKeys >= maxKeys) {
+        // SCAN can repeat a key, even after an empty page. A duplicate
+        // neither consumes the scan budget nor proves there is more data.
+        if (keys.has(key)) continue;
+        if (keys.size >= maxKeys) {
           truncated = true;
           cursor = "0";
           break;
         }
-
-        scannedKeys += 1;
-        const raw = await client.hgetall(key);
-        if (Object.keys(raw).length > 0) {
-          invitations.push(normalizeInvitation(key, raw, await client.ttl(key)));
-        }
+        keys.add(key);
       }
     } while (cursor !== "0");
 
+    const invitations: LegacyRedisInvitation[] = [];
+    for await (const { key, raw, ttl } of client.hashesWithTtl([...keys])) {
+      if (Object.keys(raw).length > 0) invitations.push(normalizeInvitation(key, raw, ttl));
+    }
     return {
       configured: true,
-      scannedKeys,
+      scannedKeys: keys.size,
       truncated,
       invitations
     };
@@ -158,7 +163,26 @@ export class RedisClient {
   }
 
   async hgetall(key: string): Promise<Record<string, string>> {
-    const result = await this.command("HGETALL", key);
+    return this.parseHash(await this.command("HGETALL", key));
+  }
+
+  // Keep a single reader on the RESP stream. Even an expired hash has a
+  // corresponding TTL reply that must be consumed before the next hash.
+  async *hashesWithTtl(keys: readonly string[]) {
+    const batchSize = 64;
+    for (let offset = 0; offset < keys.length; offset += batchSize) {
+      if (!this.socket) throw new Error("redis socket is not connected");
+      const batch = keys.slice(offset, offset + batchSize);
+      this.socket.write(batch.map(key => encodeCommand(["HGETALL", key]) + encodeCommand(["TTL", key])).join(""));
+      for (const key of batch) {
+        const raw = this.parseHash(await this.readResponse());
+        const ttl = this.parseTtl(await this.readResponse());
+        yield { key, raw, ttl };
+      }
+    }
+  }
+
+  private parseHash(result: RedisValue): Record<string, string> {
     if (!Array.isArray(result)) {
       return {};
     }
@@ -172,7 +196,10 @@ export class RedisClient {
   }
 
   async ttl(key: string): Promise<number | null> {
-    const result = await this.command("TTL", key);
+    return this.parseTtl(await this.command("TTL", key));
+  }
+
+  private parseTtl(result: RedisValue): number | null {
     const ttl = Number(result);
     return Number.isFinite(ttl) ? ttl : null;
   }

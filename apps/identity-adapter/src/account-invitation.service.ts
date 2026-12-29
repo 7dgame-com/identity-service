@@ -147,7 +147,7 @@ export class AccountInvitationService {
   }
 
   private async list() {
-    const redisScan = await this.redisReader.scanInvitations();
+    const redisScan = await this.redisReader.scanInvitations(null, "management");
     if (!redisScan.configured) {
       throw new ServiceUnavailableException({
         code: "LEGACY_INVITATION_REDIS_NOT_CONFIGURED",
@@ -155,7 +155,11 @@ export class AccountInvitationService {
       });
     }
 
-    return redisScan.invitations.map(invitationResponseFromRedis).sort((a, b) => b.createdAt - a.createdAt);
+    const now = Math.floor(Date.now() / 1000);
+    return redisScan.invitations
+      .filter(invitation => invitation.raw.quota != null)
+      .map(invitation => invitationResponseFromRedis(invitation, now))
+      .sort((a, b) => b.createdAt - a.createdAt || (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
   }
 
   private async records(originalUrl: string | undefined) {
@@ -299,17 +303,19 @@ export class AccountInvitationService {
   }
 }
 
-function invitationResponseFromRedis(invitation: LegacyRedisInvitation) {
+function invitationResponseFromRedis(invitation: LegacyRedisInvitation, now: number) {
+  const remaining = invitation.remaining ?? 0;
+  const expiresAt = invitation.expiresAt ?? 0;
   return {
     code: invitation.code,
     quota: invitation.quota ?? 0,
-    remaining: invitation.remaining ?? 0,
-    expiresAt: invitation.expiresAt ?? 0,
-    creatorId: invitation.creatorId === null ? "" : String(invitation.creatorId),
+    remaining,
+    expiresAt,
+    creatorId: invitation.raw.creatorId ?? "",
     creatorName: invitation.creatorName ?? "",
     note: invitation.note ?? "",
     createdAt: invitation.createdAt ?? 0,
-    status: statusFromFields(invitation.expiresAt, invitation.remaining)
+    status: statusFromFields(expiresAt, remaining, now)
   };
 }
 
@@ -348,8 +354,7 @@ function invalidInvitation(reason: string) {
   };
 }
 
-function statusFromFields(expiresAt: number | null, remaining: number | null): string {
-  const now = Math.floor(Date.now() / 1000);
+function statusFromFields(expiresAt: number | null, remaining: number | null, now = Math.floor(Date.now() / 1000)): string {
   if (expiresAt !== null && expiresAt <= now) {
     return "expired";
   }

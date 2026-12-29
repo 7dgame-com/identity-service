@@ -10217,6 +10217,23 @@ describe("identity-adapter native invitation management API", () => {
     ]);
   });
 
+  it("lists tied codes consistently, skipping incomplete hashes and preserving creator text", async () => {
+    const login = await loginAs(app!, "guanfei");
+    redisReader.invitations = [
+      legacyInvite("z", { createdAt: 10, remaining: null, creatorId: 1, raw: { quota: "2", creatorId: "001" } }),
+      legacyInvite("omit", { createdAt: 20, quota: null, raw: { note: "incomplete" } }),
+      legacyInvite("a", { createdAt: 10, expiresAt: null })
+    ];
+    const response = await request(app!.getHttpServer())
+      .get("/v1/plugin-user/invitations")
+      .set("Authorization", `Bearer ${login.accessToken}`)
+      .expect(200);
+    expect(response.body).toEqual([
+      expect.objectContaining({ code: "a", expiresAt: 0, status: "expired" }),
+      expect.objectContaining({ code: "z", creatorId: "001", remaining: 0, status: "used_up" })
+    ]);
+  });
+
   it("creates invitations with identity DB and legacy Redis dual-write", async () => {
     const login = await loginAs(app!, "guanfei");
 
