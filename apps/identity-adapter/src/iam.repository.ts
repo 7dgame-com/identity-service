@@ -1,6 +1,7 @@
 import { emptyShadowSnapshot, readShadowPages, type ShadowScope } from "./iam-shadow-snapshot.js";
 import { identityAccountStatus } from "./account-status.js";
 import { attachManagedMemberships, type ManagedIdentityAccount } from "./managed-identity-snapshot.js";
+import type { ManagedRoleResolver } from "./managed-role-policy.js";
 import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
@@ -231,24 +232,54 @@ export class IamRepository implements OnModuleDestroy {
       { mode: "snapshot" });
   }
 
-  async readManagedUserDetail(legacyUserId: number): Promise<ManagedIdentityAccount | null> {
+  async readManagedUserDetail(legacyUserId: number, resolveRoles?: ManagedRoleResolver): Promise<ManagedIdentityAccount | null> {
     return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
       const user = await this.findIdentityUser(legacyUserId, connection);
       if (!user || user.legacyUserId === null) return null;
-      const [account] = await this.managedMemberships([user], connection);
+      const [account] = await this.managedMemberships([user], connection, resolveRoles);
       return account;
     }, { mode: "snapshot" });
   }
 
-  async readManagedUserPage(input: IdentityManagedUserListInput) {
+  async readManagedUserPage(input: IdentityManagedUserListInput, resolveRoles?: ManagedRoleResolver) {
     return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
       const page = await this.findManagedUsers(input, connection);
-      return { ...page, users: await this.managedMemberships(page.users, connection) };
+      return { ...page, users: await this.managedMemberships(page.users, connection, resolveRoles) };
     }, { mode: "snapshot" });
   }
 
-  private managedMemberships(users: IdentityUserRow[], connection: PoolConnection) {
-    return attachManagedMemberships(users, (sql, params) => this.query(sql, params, connection), parseJsonMaybe);
+  private async managedMemberships(users: IdentityUserRow[], connection: PoolConnection, resolveRoles?: ManagedRoleResolver) {
+    const accounts = await attachManagedMemberships(users, (sql, params) => this.query(sql, params, connection), parseJsonMaybe);
+    if (resolveRoles && accounts.length) {
+      const overrides = await resolveRoles(accounts, (ids, checksum) => this.listManagedRoles(ids, checksum, connection));
+      for (const account of accounts) account.roles = overrides.get(account.id) ?? account.roles;
+    }
+    return accounts;
+  }
+
+  async listManagedRoles(
+    ids: number[], checksum: string, connection: PoolConnection | Pool | null = this.pool
+  ): Promise<Map<number, string[]>> {
+    const result = new Map<number, string[]>();
+    if (!ids.length || !(await this.tableExists("identity_iam_subject_assignments", connection))) return result;
+    for (let offset = 0; offset < ids.length; offset += 100) {
+      const subjects = ids.slice(offset, offset + 100).map(id => "legacy:" + id);
+      const rows = await this.query<RowDataPacket[]>(
+        `SELECT identity_user_id AS identityUserId, item_name AS itemName, item_type AS itemType
+           FROM identity_iam_subject_assignments
+          WHERE identity_user_id IN (?) AND policy_checksum = ? AND status = 'candidate'
+          ORDER BY identity_user_id, item_name`, [subjects, checksum], connection
+      );
+      for (const row of rows) {
+        // MySQL may compare strings case-insensitively. Keep the original strict type check.
+        if (row.itemType !== "role") continue;
+        const id = Number(String(row.identityUserId).slice("legacy:".length));
+        const roles = result.get(id) ?? [];
+        roles.push(String(row.itemName));
+        result.set(id, roles);
+      }
+    }
+    return result;
   }
 
   async getIdentityUserByLegacyId(legacyUserId: number): Promise<IdentityUserRow | null> {

@@ -19,6 +19,7 @@ import { EmailChangeTokenError, EmailChangeTokenRepository } from "../src/email-
 import { EmailDeliveryService } from "../src/email-delivery.service.js";
 import { EmailVerificationChallengeError, EmailVerificationChallengeRepository } from "../src/email-verification-challenge.repository.js";
 import { IamRepository } from "../src/iam.repository.js";
+import type { ManagedRoleResolver } from "../src/managed-role-policy.js";
 import { createIamPermissionPolicySnapshot } from "../src/iam-permission-model.js";
 import { loadConfig } from "../src/config.js";
 import { IdentitySessionRepository, InvalidRefreshTokenError } from "../src/identity-session.repository.js";
@@ -768,20 +769,32 @@ class FakeIamRepository {
     return this.identityUsers.get(legacyUserId) ?? null;
   }
 
-  async readManagedUserDetail(id: number) {
+  async readManagedUserDetail(id: number, resolveRoles?: ManagedRoleResolver) {
     const identity = await this.getIdentityUserByLegacyId(id);
     if (!identity) return null;
+    const roles = (await this.listRoleAssignmentsShadow(id)).map(row => row.roleName);
+    const native = await resolveRoles?.([{ id, roles }], (ids, checksum) => this.listManagedRoles(ids, checksum));
     return {
+      id,
       identity,
-      roles: (await this.listRoleAssignmentsShadow(id)).map(row => row.roleName),
+      roles: native?.get(id) ?? roles,
       organizations: await this.listOrganizationMembershipsShadow(id)
     };
   }
 
-  async readManagedUserPage(input: Parameters<FakeIamRepository["listManagedUsers"]>[0]) {
+  async readManagedUserPage(input: Parameters<FakeIamRepository["listManagedUsers"]>[0], resolveRoles?: ManagedRoleResolver) {
     const result = await this.listManagedUsers(input);
-    const users = await Promise.all(result.users.map(row => this.readManagedUserDetail(row.legacyUserId)));
+    const users = await Promise.all(result.users.map(row => this.readManagedUserDetail(row.legacyUserId, resolveRoles)));
     return { ...result, users };
+  }
+
+  async listManagedRoles(ids: number[], checksum: string) {
+    const roles = new Map<number, string[]>();
+    for (const id of ids) {
+      const assignments = await this.listSubjectAssignments("legacy:" + id, checksum);
+      roles.set(id, assignments.filter(row => row.itemType === "role").map(row => row.itemName));
+    }
+    return roles;
   }
 
   async readShadowSnapshot(ids: number[]) {

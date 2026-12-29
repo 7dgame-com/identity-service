@@ -35,6 +35,29 @@ function user(id: number, username = "original") {
 const org = (organizationId: number) => ({ organizationId, organizationRole: "member", metadata: {} });
 
 describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transactions", () => {
+  it("uses just candidate roles for the requested policy and subject, in item order", () => withSubject(async (repo, id, db) => {
+    const subject = "legacy:" + id;
+    const checksum = "b".repeat(64);
+    try {
+      await db.query(
+        `INSERT INTO identity_iam_subject_assignments
+           (identity_user_id, item_name, item_type, policy_checksum, source, status) VALUES ?`,
+        [[
+          [subject, "user", "role", checksum, "one", "candidate"],
+          [subject, "admin", "role", checksum, "one", "candidate"],
+          [subject, "user", "role", checksum, "two", "candidate"],
+          [subject, "read", "permission", checksum, "one", "candidate"],
+          [subject, "upper", "ROLE", checksum, "one", "candidate"],
+          [subject, "expired", "role", checksum, "one", "retired"],
+          [subject, "old", "role", "c".repeat(64), "one", "candidate"]
+        ]]
+      );
+      expect(await repo.listManagedRoles([id], checksum)).toEqual(new Map([[id, ["admin", "user", "user"]]]));
+    } finally {
+      await db.execute("DELETE FROM identity_iam_subject_assignments WHERE identity_user_id=?", [subject]);
+    }
+  }));
+
   it("keeps the same ordered memberships on management pages and details", () => withSubject(async (repo, id) => {
     const username = "managed-" + randomUUID();
     await repo.upsertIdentityUserShadow(user(id, username), { roles: ["expired"], organizations: [org(7)] });

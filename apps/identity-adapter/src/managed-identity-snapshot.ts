@@ -2,6 +2,7 @@ import type { RowDataPacket } from "mysql2/promise";
 import type { IdentityUserRow, IdentityOrganizationShadowRow } from "./iam.repository.js";
 
 export interface ManagedIdentityAccount {
+  id: number;
   identity: IdentityUserRow;
   roles: string[];
   organizations: Pick<IdentityOrganizationShadowRow, "organizationId" | "metadata">[];
@@ -18,7 +19,7 @@ export async function attachManagedMemberships(
   const accounts = new Map<number, ManagedIdentityAccount>();
   for (const identity of users) {
     if (identity.legacyUserId === null) throw new Error("identity_user_missing_legacy_user_id");
-    accounts.set(identity.legacyUserId, { identity, roles: [], organizations: [] });
+    accounts.set(identity.legacyUserId, { id: identity.legacyUserId, identity, roles: [], organizations: [] });
   }
   const ids = [...accounts.keys()];
   const tables = await read(

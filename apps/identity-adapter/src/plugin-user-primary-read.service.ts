@@ -6,6 +6,7 @@ import { identityNativeRoleWriteTargetDecision } from "./iam-role-write-target-c
 import { IamOrganizationWriteRepository } from "./iam-organization-write.repository.js";
 import { identityNativeOrganizationWriteTargetDecision } from "./iam-organization-write-target-control.js";
 import { IamRepository } from "./iam.repository.js";
+import { managedRoleResolver } from "./managed-role-policy.js";
 import type { ManagedIdentityAccount } from "./managed-identity-snapshot.js";
 import { VerifiedAccessToken } from "./jwt-issuer.service.js";
 import {
@@ -185,12 +186,12 @@ export class PluginUserPrimaryReadService {
   }
 
   private async identityUserById(id: number): Promise<LegacyUserReadModel | null> {
-    const account = await this.repository.readManagedUserDetail(id);
+    const account = await this.repository.readManagedUserDetail(id, managedRoleResolver(this.config.iam, "shadow"));
     return account ? this.toManagedUser(account) : null;
   }
 
   private async identityUserList(input: LegacyManagedUserListInput): Promise<LegacyManagedUserListResult> {
-    const result = await this.repository.readManagedUserPage(input);
+    const result = await this.repository.readManagedUserPage(input, managedRoleResolver(this.config.iam, "shadow"));
     const users = await Promise.all(result.users.map((user) => this.toManagedUser(user)));
 
     return {
@@ -203,14 +204,8 @@ export class PluginUserPrimaryReadService {
   }
 
   private async toManagedUser(account: ManagedIdentityAccount): Promise<LegacyUserReadModel> {
-    const { identity } = account;
-    const legacyUserId = identity.legacyUserId;
-    if (legacyUserId === null) {
-      throw new Error("identity_user_missing_legacy_user_id");
-    }
-
+    const { identity, id: legacyUserId, roles } = account;
     const metadata = recordMetadata(identity.metadata);
-    const roleNames = await this.managedRoleNames(legacyUserId, account.roles, "shadow");
     const organizations = await this.authoritativeOrganizations(
       legacyUserId,
       account.organizations.map(toLegacyOrganization)
@@ -226,7 +221,7 @@ export class PluginUserPrimaryReadService {
       createdAt: numberOrNull(metadata.legacyCreatedAt) ?? secondsFromIso(identity.createdAt),
       updatedAt: numberOrNull(metadata.legacyUpdatedAt) ?? secondsFromIso(identity.updatedAt),
       userInfo: metadata.legacyUserInfo ?? null,
-      roles: roleNames,
+      roles,
       organizations,
       source: "legacy"
     };
@@ -234,17 +229,21 @@ export class PluginUserPrimaryReadService {
 
   private async withAuthoritativeRoles(user: LegacyUserReadModel | null): Promise<LegacyUserReadModel | null> {
     if (!user) return null;
-    const roles = await this.managedRoleNames(user.id, user.roles, "legacy");
-    return {
-      ...user,
-      roles,
-      // Protected root subjects are intentionally excluded from organization
-      // candidate materialization. Their compatible read model therefore stays
-      // on the existing read-only Legacy organization projection.
-      organizations: isProtectedOrganizationReadSubject(user, roles)
+    const [result] = await this.withAuthoritativeUsers([user]);
+    return result;
+  }
+
+  private async withAuthoritativeUsers(users: LegacyUserReadModel[]): Promise<LegacyUserReadModel[]> {
+    const resolveRoles = managedRoleResolver(this.config.iam, "legacy");
+    const overrides = await resolveRoles(users, (ids, checksum) => this.repository.listManagedRoles(ids, checksum));
+    return Promise.all(users.map(async user => {
+      const roles = overrides.get(user.id) ?? user.roles;
+      // Protected subjects have no organization candidate. Keep the Legacy projection.
+      const organizations = isProtectedOrganizationReadSubject(user, roles)
         ? user.organizations
-        : await this.authoritativeOrganizations(user.id, user.organizations)
-    };
+        : await this.authoritativeOrganizations(user.id, user.organizations);
+      return { ...user, roles, organizations };
+    }));
   }
 
   private async authoritativeOrganizations(
@@ -274,43 +273,8 @@ export class PluginUserPrimaryReadService {
   private async withAuthoritativeListRoles(result: LegacyManagedUserListResult): Promise<LegacyManagedUserListResult> {
     return {
       ...result,
-      users: await Promise.all(result.users.map(async (user) => (await this.withAuthoritativeRoles(user))!))
+      users: await this.withAuthoritativeUsers(result.users)
     };
-  }
-
-  private async managedRoleNames(legacyUserId: number, currentRoleNames: string[], source: "legacy" | "shadow"): Promise<string[]> {
-    const roleWrite = this.config.iam;
-    if (currentRoleNames.includes("root")) {
-      return currentRoleNames;
-    }
-    const ownsTarget = roleWrite.roleWriteMode === "identity-native"
-      && roleWrite.roleWriteIdentityNativeExecutionEnabled
-      && identityNativeRoleWriteTargetDecision(roleWrite, legacyUserId).owned;
-
-    if (!ownsTarget) {
-      return currentRoleNames;
-    }
-
-    const policyChecksum = (roleWrite.roleWritePolicyChecksum ?? "").trim().toLowerCase();
-    if (!/^[a-f0-9]{64}$/.test(policyChecksum)) {
-      throw new Error("identity_native_role_read_policy_checksum_missing");
-    }
-
-    const assignments = await this.repository.listSubjectAssignments(
-      `legacy:${legacyUserId}`,
-      policyChecksum
-    );
-    const roles = assignments
-      .filter((assignment) => assignment.itemType === "role")
-      .map((assignment) => assignment.itemName);
-    if (roles.length === 0) {
-      // Candidate import intentionally stores no rows for a Legacy subject with no assignments.
-      if (source === "legacy" && currentRoleNames.length === 0) {
-        return [];
-      }
-      throw new Error("identity_native_role_read_assignment_missing");
-    }
-    return roles;
   }
 
   private async fallback<T>(

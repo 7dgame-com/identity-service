@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../src/config.js";
+import { managedRoleResolver } from "../src/managed-role-policy.js";
 import { IamRepository } from "../src/iam.repository.js";
 
 function fixture(size: number, options: { missing?: boolean; fail?: boolean } = {}) {
@@ -16,6 +18,10 @@ function fixture(size: number, options: { missing?: boolean; fail?: boolean } = 
       if (q.includes("FROM identity_users")) {
         const keys = q.includes("LIMIT 1") && !q.includes("OFFSET") ? ids.filter(id => id === params[0]) : ids;
         return [keys.map(id => ({ id: "other:" + id, legacyUserId: id, username: "name" + id, status: "active" }))];
+      }
+      if (q.includes("FROM identity_iam_subject_assignments")) {
+        expect(params).toEqual([ids.map(id => "legacy:" + id), "a".repeat(64)]);
+        return [ids.map(id => ({ identityUserId: "legacy:" + id, itemType: "role", itemName: "native-" + id }))];
       }
       expect(q).toContain("legacy_user_id IN (?)");
       expect(q).toContain("status = 'shadow'");
@@ -39,7 +45,62 @@ function fixture(size: number, options: { missing?: boolean; fail?: boolean } = 
   return { ids, calls, repository };
 }
 
+describe("native role ownership for managed users", () => {
+  const iam = {
+    ...loadConfig().iam,
+    roleWriteMode: "identity-native" as const,
+    roleWriteIdentityNativeExecutionEnabled: true,
+    roleWriteIdentityNativeTargetLegacyUserId: 0,
+    roleWriteIdentityNativeTargetMode: "allowlist" as const,
+    roleWriteIdentityNativeTargetAllowlist: "1,2",
+    roleWritePolicyChecksum: " " + "A".repeat(64) + " "
+  };
+
+  it("limits reads and overrides to owned, non-root subjects", async () => {
+    const read = vi.fn(async () => new Map([[1, ["unexpected"]], [2, ["student"]], [3, ["unexpected"]]]));
+    const users = [{ id: 1, roles: ["user", "root"] }, { id: 2, roles: [] }, { id: 3, roles: ["user"] }];
+    expect(await managedRoleResolver(iam, "shadow")(users, read)).toEqual(new Map([[2, ["student"]]]));
+    expect(read).toHaveBeenCalledExactlyOnceWith([2], "a".repeat(64));
+  });
+
+  it("requires the policy checksum only for selected users", async () => {
+    const resolve = managedRoleResolver({ ...iam, roleWritePolicyChecksum: undefined }, "legacy");
+    const read = vi.fn(async () => new Map());
+    expect(await resolve([{ id: 1, roles: ["root"] }, { id: 3, roles: [] }], read)).toEqual(new Map());
+    await expect(resolve([{ id: 2, roles: [] }], read)).rejects.toThrow("identity_native_role_read_policy_checksum_missing");
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("tolerates a missing native assignment only for empty legacy roles", async () => {
+    const read = async () => new Map();
+    const users = [{ id: 2, roles: [] }];
+    const legacy = managedRoleResolver(iam, "legacy");
+    expect(await legacy(users, read)).toEqual(new Map([[2, []]]));
+    await expect(legacy([{ id: 2, roles: ["user"] }], read)).rejects.toThrow("identity_native_role_read_assignment_missing");
+    await expect(managedRoleResolver(iam, "shadow")(users, read)).rejects.toThrow("identity_native_role_read_assignment_missing");
+  });
+});
+
 describe("managed identity accounts and shadow memberships", () => {
+  it("reads native roles for the whole page before committing the user snapshot", async () => {
+    const { ids, repository, calls } = fixture(100);
+    const page = await repository.readManagedUserPage({ page: 1, pageSize: 100 }, (subjects, read) =>
+      read(subjects.map(subject => subject.id), "a".repeat(64))
+    );
+    expect(page.users.map(account => account.roles)).toEqual(ids.map(id => ["native-" + id]));
+    expect(calls.filter(q => /^(SELECT|SHOW)/.test(q))).toHaveLength(8);
+    expect(calls.at(-3)).toContain("FROM identity_iam_subject_assignments");
+    expect(calls.slice(-2)).toEqual(["commit", "release"]);
+  });
+
+  it("rolls back the snapshot on a native role error", async () => {
+    const { repository, calls } = fixture(1);
+    await expect(repository.readManagedUserDetail(1, async () => {
+      throw new Error("missing assignment");
+    })).rejects.toThrow("missing assignment");
+    expect(calls.slice(-2)).toEqual(["rollback", "release"]);
+  });
+
   it.each([1, 20, 100])("keeps one snapshot and bounded reads for %i users", async size => {
     const { ids, calls, repository } = fixture(size);
     const page = await repository.readManagedUserPage({ page: 1, pageSize: size });
