@@ -14,6 +14,7 @@ import { addMemberships, replaceMemberships } from "./shared-user-memberships.js
 import { lockProfile } from "./shared-user-avatars.js";
 import { deleteLockedAccount } from "./shared-user-deletion.js";
 import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
+import { organizationTitleErrors } from "./shared-user-text.js";
 import { validStatus } from "./shared-user-status.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
@@ -325,8 +326,8 @@ async function organization(ctx: Context, operation: OrganizationOperation): Pro
   const { conn, body } = ctx;
   const error = (errors: Body) => failure(422, 4220, "参数校验失败", { errors });
   const ok = (data: Body) => success({ code: 0, message: "ok", data });
-  const errors: Body = {};
   if (operation === "bind" || operation === "unbind") {
+    const errors: Body = {};
     if ([body.user_id, body.organization_id].some(value => value == null || value === "")) {
       return failure(400, 4000, "缺少必要参数: user_id, organization_id");
     }
@@ -352,8 +353,8 @@ async function organization(ctx: Context, operation: OrganizationOperation): Pro
     return ok({ user_id: uid, organization_id: org });
   }
   const title = str(body.title).trim();
-  if (!title || [...title].length > 255) errors.title = [title ? "Title只能包含至多255个字符。" : "Title不能为空。"];
   if (operation === "create") {
+    const errors = await organizationTitleErrors(conn, title);
     const name = str(body.name).toLowerCase().trim();
     const occupied = ['Name的值"' + name + '"已经被占用了。'];
     if ([...name].length > 64) errors.name = ["Name只能包含至多64个字符。"];
@@ -373,6 +374,7 @@ async function organization(ctx: Context, operation: OrganizationOperation): Pro
   if (!id) return failure(400, 4000, "缺少必要参数: id");
   const [existing] = await rows(conn, "SELECT id,title,name FROM organization WHERE id=? FOR UPDATE", id);
   if (!existing) return failure(404, 4004, "组织不存在");
+  const errors = await organizationTitleErrors(conn, title);
   if (Object.keys(errors).length) return error(errors);
   await write(conn, "UPDATE organization SET title=?,updated_at=? WHERE id=?", title, now(), id);
   return ok({ ...existing, title });

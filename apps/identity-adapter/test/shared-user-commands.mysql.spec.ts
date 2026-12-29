@@ -454,6 +454,20 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     } finally { query.mockRestore(); }
   });
 
+  it("checks organization titles before creating or renaming, preserving the original value on rejection", async () => {
+    const update = "v1/organization/update";
+    const create = "v1/organization/create";
+    const bad = { title: "课\ud800件", name: "new-school" };
+    const invalid = { status: 422, body: { code: 4220, errors: { title: ["Title必须是一条字符串。"] } } };
+    expect(await command(create, 1, bad)).toMatchObject(invalid);
+    expect(await read("SELECT id FROM organization WHERE name='new-school'")).toHaveLength(0);
+    expect((await command(update, 1, bad, { id: "500" })).status).toBe(404);
+    const title = "𠮷".repeat(255);
+    expect((await command(update, 1, { title }, { id: "1" })).status).toBe(200);
+    expect(await command(update, 1, bad, { id: "1" })).toMatchObject(invalid);
+    expect((await read("SELECT title FROM organization WHERE id=1"))[0].title).toBe(title);
+  });
+
   it("R04–R05 and F02 keep mixed updates atomic and refuse stale membership edits", async () => {
     expect((await command("v1/organization/create", 1, { title: "A", name: "alpha" })).status).toBe(422);
     expect((await command("v1/organization/create", 1, { title: "Other", name: "other" })).status).toBe(200);
