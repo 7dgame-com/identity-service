@@ -44,8 +44,16 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80)," +
           "user_id INT NOT NULL, FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)",
         ...["verse", "meta", "resource", "phototype"].map(table =>
-          "CREATE TABLE " + table + " (id INT PRIMARY KEY, author_id INT NOT NULL, updater_id INT, " +
+          "CREATE TABLE " + table + " (id INT PRIMARY KEY, author_id INT NOT NULL, updater_id INT, image_id INT, " +
+          "FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE CASCADE, " +
           "FOREIGN KEY (author_id) REFERENCES user(id) ON DELETE CASCADE, FOREIGN KEY (updater_id) REFERENCES user(id) ON DELETE CASCADE)"),
+        "ALTER TABLE resource ADD file_id INT, ADD FOREIGN KEY (file_id) REFERENCES file(id) ON DELETE CASCADE",
+        ...["edu_class", "edu_school", "`group`"].map(table =>
+          "CREATE TABLE " + table + " (id INT PRIMARY KEY, user_id INT, image_id INT, " +
+          "FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE CASCADE)"),
+        "CREATE TABLE space (id INT PRIMARY KEY, user_id INT, image_id INT, file_id INT, mesh_id INT NOT NULL, " +
+          "FOREIGN KEY (mesh_id) REFERENCES file(id) ON DELETE CASCADE, FOREIGN KEY (file_id) REFERENCES file(id) ON DELETE SET NULL, " +
+          "FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE SET NULL)",
         "CREATE TABLE snapshot (id INT PRIMARY KEY, verse_id INT NOT NULL, created_by INT, " +
           "FOREIGN KEY (verse_id) REFERENCES verse(id) ON DELETE CASCADE, FOREIGN KEY (created_by) REFERENCES user(id) ON DELETE CASCADE)",
         `CREATE TABLE user_info (id INT PRIMARY KEY AUTO_INCREMENT,user_id INT,info JSON,avatar_id INT,
@@ -287,6 +295,26 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await remove()).toMatchObject({ status: 200, revokeUserIds: [4] });
     expect(await read("SELECT id FROM verse")).toEqual([{ id: 7 }]);
     expect(await read("SELECT id FROM snapshot")).toEqual([{ id: 1 }]);
+  });
+
+  it.each(["v1/person/delete", plugin + "delete-user"])("%s preserves shared file references before detaching avatars", async action => {
+    await conn.query("INSERT INTO file(id,user_id) VALUES(9,4)");
+    await conn.query("INSERT INTO user_info(user_id,avatar_id,points) VALUES(5,9,37)");
+    await conn.query("INSERT INTO verse(id,author_id,image_id) VALUES(7,5,9),(8,4,9)");
+    await conn.query("INSERT INTO space(id,user_id,mesh_id,image_id) VALUES(5,5,9,9)");
+    await conn.query("INSERT INTO edu_class(id,image_id) VALUES(1,9)");
+    const remove = () => command(action, 1, { id: 4 }, { id: "4" });
+    for (const sql of ["UPDATE space SET mesh_id=8", "UPDATE verse SET image_id=8 WHERE id=7", "UPDATE edu_class SET image_id=8"]) {
+      const result = await remove();
+      expect(result).toMatchObject({ status: 409, body: { code: action.startsWith(plugin) ? 4091 : 0 } });
+      expect(result.revokeUserIds).toBeUndefined();
+      expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='4'")).toHaveLength(2);
+      expect(await read("SELECT avatar_id,points FROM user_info WHERE user_id=5")).toEqual([{ avatar_id: 9, points: 37 }]);
+      await conn.query(sql);
+    }
+    expect(await remove()).toMatchObject({ status: 200, revokeUserIds: [4] });
+    expect(await read("SELECT id FROM verse")).toEqual([{ id: 7 }]);
+    expect(await read("SELECT image_id,mesh_id FROM space")).toEqual([{ image_id: null, mesh_id: 8 }]);
   });
 
   it.each(["v1/person/delete", plugin + "delete-user"])("%s only clears the avatar of another account", async action => {

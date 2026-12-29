@@ -50,7 +50,9 @@ export class SharedUserService implements OnModuleDestroy {
     return ownsSharedAction(this.phase, action);
   }
 
-  private async transaction<T extends { status: number }>(run: (conn: PoolConnection) => Promise<T>) {
+  private async transaction<T extends { status: number }>(
+    run: (conn: PoolConnection) => Promise<T>, mode: "read-committed" | "repeatable-read" = "read-committed"
+  ) {
     const db = this.config.legacyWriteDb;
     if (this.phase === "off" || !db.host || !db.user || db.name !== this.config.legacyDb.name) throw unavailable();
     this.pool ??= mysql.createPool({
@@ -59,7 +61,7 @@ export class SharedUserService implements OnModuleDestroy {
       database: db.name, connectionLimit: 8, queueLimit: 32, connectTimeout: 3000
     });
     return withMysqlTransaction(await this.pool.getConnection(), run, {
-      mode: "read-committed",
+      mode,
       commitWhen: result => result.status >= 200 && result.status < 300
     });
   }
@@ -155,8 +157,12 @@ export class SharedUserService implements OnModuleDestroy {
           message: applied ? "操作已提交，请刷新核对" : "操作标识已使用，请核对原操作"
         });
       }
+      const policy = sharedAction(action);
+      // Account deletion needs next-key locks through the cascade. Invitation
+      // deletion and all other shared commands keep their original isolation.
+      const deletingUser = (policy?.kind === "target" || policy?.kind === "person") && policy.operation === "delete";
       const result = await this.transaction<Awaited<ReturnType<typeof executeSharedCommand>>>(async conn => {
-        const outcome = sharedAction(action)?.kind === "invitation"
+        const outcome = policy?.kind === "invitation"
           ? await sharedInvitation(conn, this.config.invitationDiagnostics.redisUrl, action, actorId, body, device)
           : await executeSharedCommand(conn, command);
         if ("revokeUserIds" in outcome && outcome.revokeUserIds?.length) {
@@ -164,7 +170,7 @@ export class SharedUserService implements OnModuleDestroy {
           await this.operations.stageRevocations(key, outcome.revokeUserIds);
         }
         return outcome;
-      });
+      }, deletingUser ? "repeatable-read" : "read-committed");
       if (result.revokeUserIds?.length) {
         // Never let loss of the ledger connection skip both session stores.
         // finishRevocation also persists the final status, or leaves pending.

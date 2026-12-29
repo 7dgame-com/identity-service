@@ -158,9 +158,21 @@ describe("shared user ingress", () => {
     conn.query.mockResolvedValueOnce(undefined).mockResolvedValueOnce([[{ id: 7, status: 10 }]]).mockResolvedValueOnce([queryRows]);
     vi.mocked(RedisClient.prototype.command).mockImplementation(async op => op === "DEL" || op === "EVAL" ? 1 : null);
     await api.post(path).set(internal).send({ action, body: { quota: 1, code: "test" } }).expect(200);
+    expect(conn.query).toHaveBeenCalledWith("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     expect(vi.mocked(RedisClient.prototype.command).mock.calls.at(-1)?.[0]).toBe(operation === "create" ? "EVAL" : "DEL");
     expect(commands.executeSharedCommand).not.toHaveBeenCalled();
     expect(conn.commit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["v1/person/delete", "v1/plugin-user/delete-user"])("%s protects reference ranges until rollback", async action => {
+    const api = await start("accounts");
+    vi.mocked(commands.executeSharedCommand).mockResolvedValueOnce({ status: 409, body: { code: 4091 } });
+    await api.post(path).set(internal).send({ action, body: { id: 21 }, params: { id: "21" } }).expect(409);
+    expect(conn.query).toHaveBeenCalledWith("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+    expect(conn.query).toHaveBeenCalledBefore(conn.beginTransaction);
+    expect(conn.rollback).toHaveBeenCalledOnce();
+    expect(ledger.stageRevocations).not.toHaveBeenCalled();
+    expect(ledger.finishShared).toHaveBeenCalledWith(expect.any(String), "rejected");
   });
 
   it("discards an uncertain rollback on denial and leaves the reservation unresolved", async () => {

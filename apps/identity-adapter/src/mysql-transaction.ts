@@ -1,7 +1,7 @@
 import type { PoolConnection } from "mysql2/promise";
 
 interface TransactionOptions<T> {
-  mode?: "write" | "read-committed" | "snapshot";
+  mode?: "write" | "read-committed" | "repeatable-read" | "snapshot";
   commitWhen?: (result: T) => boolean;
 }
 
@@ -19,6 +19,7 @@ export async function withMysqlTransaction<T>(
       await startSnapshot(connection);
     } else {
       if (mode === "read-committed") await connection.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      if (mode === "repeatable-read") await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
       await connection.beginTransaction();
     }
     rollbackOnError = true;
