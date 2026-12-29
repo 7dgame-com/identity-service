@@ -225,6 +225,25 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect((await command("v1/person/delete", 1, {}, { id: "4" })).status).toBe(200);
   });
 
+  it("replaces a large organization set in bounded writes and preserves stale checks", async () => {
+    const ids = Array.from({ length: 501 }, (_, index) => index + 10);
+    await conn.query("INSERT INTO organization(id,title,name) VALUES ?", [ids.map(id => [id, "Group " + id, "group-" + id])]);
+    const query = vi.spyOn(conn, "query");
+    try {
+      const result = await command(plugin + "update-user", 1, {
+        id: 4, organization_ids: [...ids].reverse().concat(ids[0]), expected_organization_ids: [1]
+      });
+      expect(result.status).toBe(200);
+      const inserts = query.mock.calls.filter(([sql]) => String(sql).startsWith("INSERT INTO user_organization"));
+      expect(inserts).toHaveLength(3);
+      expect((await command(plugin + "update-user", 1, {
+        id: 4, organization_ids: [], expected_organization_ids: [1]
+      })).status).toBe(409);
+      const actual = await read("SELECT organization_id FROM user_organization WHERE user_id=4 ORDER BY organization_id");
+      expect(actual.map(row => row.organization_id)).toEqual(ids);
+    } finally { query.mockRestore(); }
+  });
+
   it("R04–R05 and F02 keep mixed updates atomic and refuse stale membership edits", async () => {
     expect((await command("v1/organization/create", 1, { title: "A", name: "alpha" })).status).toBe(422);
     expect((await command("v1/organization/create", 1, { title: "Other", name: "other" })).status).toBe(200);

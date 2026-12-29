@@ -8,6 +8,7 @@ import {
 } from "./shared-user-permissions.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
+import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
 export { authorizeSharedPermission };
@@ -133,13 +134,6 @@ async function sameMembership(conn: PoolConnection, id: number, expected: unknow
   return ids.length === existing.length && ids.every((org, index) => org === +existing[index].organization_id);
 }
 
-async function replaceMembership(conn: PoolConnection, id: number, ids: number[]) {
-  await write(conn, "DELETE FROM user_organization WHERE user_id=?", id);
-  for (const org of ids) {
-    await write(conn, "INSERT INTO user_organization (user_id,organization_id) VALUES (?,?)", id, org);
-  }
-}
-
 async function grantRoles(conn: PoolConnection, id: number, role: string, current: string[]) {
   let count = 0;
   for (const item of assignedRoles(role)) {
@@ -162,7 +156,7 @@ async function insertAccount(conn: PoolConnection, body: Body, username: string,
   if (await hasExistingAccountData(conn, id)) throw new Error("Existing account data found");
   await write(conn, "INSERT INTO user_info(user_id) VALUES (?)", id);
   await grantRoles(conn, id, role, []);
-  if (ids.length) await replaceMembership(conn, id, ids);
+  await addMemberships(conn, id, ids);
   return id;
 }
 
@@ -244,7 +238,7 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
     await write(conn, "UPDATE user SET ? WHERE id=?", changes, target.id);
     await ensureProfile(conn, target.id);
   }
-  if (ids !== null) await replaceMembership(conn, target.id, ids);
+  if (ids !== null) await replaceMemberships(conn, target.id, ids);
   const updated = await lockUser(conn, target.id);
   if (!updated) return missing();
   const revoke = changes.password_hash || ("status" in changes && changes.status !== 10);
