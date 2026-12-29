@@ -188,6 +188,9 @@ describe.skipIf(!enabled)("IAM organization write MySQL integration", () => {
         legacyUserId,
         organizations: [{ id: legacyOrganizationId, name: `mysql-org-${legacyOrganizationId}` }]
       });
+      const group = await second.candidatesForLegacyUsers([legacyUserId, -1]);
+      expect(group.get(legacyUserId)).toMatchObject([{ id: legacyOrganizationId, name: `mysql-org-${legacyOrganizationId}` }]);
+      expect(group.has(-1)).toBe(false);
       await first.replaceCandidate({
         operationKey: materializationOperationKey,
         legacyUserId,
@@ -197,6 +200,7 @@ describe.skipIf(!enabled)("IAM organization write MySQL integration", () => {
         legacyUserId,
         organizations: []
       });
+      expect(await second.candidatesForLegacyUsers([-1, legacyUserId])).toEqual(new Map([[legacyUserId, []]]));
 
       const identityNativeOrganization = {
         id: legacyOrganizationId,

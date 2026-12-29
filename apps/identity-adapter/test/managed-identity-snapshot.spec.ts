@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { managedRoleResolver } from "../src/managed-role-policy.js";
+import { managedUserResolver } from "../src/managed-membership-policy.js";
 import { IamRepository } from "../src/iam.repository.js";
 
 function fixture(size: number, options: { missing?: boolean; fail?: boolean } = {}) {
@@ -22,6 +23,10 @@ function fixture(size: number, options: { missing?: boolean; fail?: boolean } = 
       if (q.includes("FROM identity_iam_subject_assignments")) {
         expect(params).toEqual([ids.map(id => "legacy:" + id), "a".repeat(64)]);
         return [ids.map(id => ({ identityUserId: "legacy:" + id, itemType: "role", itemName: "native-" + id }))];
+      }
+      if (q.includes("FROM identity_organization_membership_snapshots")) {
+        expect(params).toEqual([ids]);
+        return [ids.map(id => ({ legacyUserId: id, id: id === 1 ? null : id * 10, name: "school", title: "S" }))];
       }
       expect(q).toContain("legacy_user_id IN (?)");
       expect(q).toContain("status = 'shadow'");
@@ -84,13 +89,53 @@ describe("native role ownership for managed users", () => {
 describe("managed identity accounts and shadow memberships", () => {
   it("reads native roles for the whole page before committing the user snapshot", async () => {
     const { ids, repository, calls } = fixture(100);
-    const page = await repository.readManagedUserPage({ page: 1, pageSize: 100 }, (subjects, read) =>
-      read(subjects.map(subject => subject.id), "a".repeat(64))
-    );
+    const resolve = managedUserResolver({
+      ...loadConfig().iam,
+      roleWriteMode: "identity-native", roleWriteIdentityNativeExecutionEnabled: true,
+      roleWriteIdentityNativeTargetLegacyUserId: 0, roleWriteIdentityNativeTargetMode: "full",
+      roleWriteIdentityNativeTargetAllowlist: "", roleWriteRolloutMode: "full", roleWritePolicyChecksum: "a".repeat(64)
+    }, "shadow", () => false);
+    const page = await repository.readManagedUserPage({ page: 1, pageSize: 100 }, resolve);
     expect(page.users.map(account => account.roles)).toEqual(ids.map(id => ["native-" + id]));
     expect(calls.filter(q => /^(SELECT|SHOW)/.test(q))).toHaveLength(8);
     expect(calls.at(-3)).toContain("FROM identity_iam_subject_assignments");
     expect(calls.slice(-2)).toEqual(["commit", "release"]);
+  });
+
+  it("loads native organizations on the same page connection, including an explicit empty snapshot", async () => {
+    const { repository, calls } = fixture(100);
+    const resolve = managedUserResolver({
+      ...loadConfig().iam, roleWriteMode: "disabled", organizationWriteMode: "identity-native",
+      organizationWriteIdentityNativeExecutionEnabled: true, organizationWriteRouteIntegrationEnabled: true,
+      organizationWriteRolloutMode: "full"
+    }, "shadow", () => true);
+    const page = await repository.readManagedUserPage({ page: 1, pageSize: 100 }, resolve);
+    expect(page.users.at(-1)?.organizations).toEqual([]);
+    expect(page.users.at(-2)?.organizations).toMatchObject([{ id: 20, title: "S" }]);
+    expect(calls.filter(q => /^(SELECT|SHOW)/.test(q))).toHaveLength(7);
+    expect(calls.at(-3)).toContain("FROM identity_organization_membership_snapshots");
+    expect(calls.slice(-2)).toEqual(["commit", "release"]);
+  });
+
+  it("keeps protected organizations after resolving roles and rejects a missing ordinary candidate", async () => {
+    const { repository } = fixture(3);
+    const { users } = await repository.readManagedUserPage({ page: 1, pageSize: 3 });
+    users[0].username = "root";
+    const resolve = managedUserResolver({
+      ...loadConfig().iam, roleWriteMode: "identity-native", roleWriteIdentityNativeExecutionEnabled: true,
+      roleWriteIdentityNativeTargetLegacyUserId: 2, roleWriteIdentityNativeTargetMode: "single-target",
+      roleWriteIdentityNativeTargetAllowlist: "", roleWritePolicyChecksum: "b".repeat(64),
+      organizationWriteMode: "identity-native", organizationWriteIdentityNativeExecutionEnabled: true,
+      organizationWriteRouteIntegrationEnabled: true, organizationWriteRolloutMode: "full"
+    }, "shadow", () => true);
+    const roles = async () => new Map([[2, ["root"]]]);
+    const organizations = vi.fn(async () => new Map([[1, []], [2, []], [3, []]]));
+    const result = await resolve(users, { roles, organizations });
+    expect(organizations).toHaveBeenCalledExactlyOnceWith([1]);
+    expect(result[1]).toMatchObject({ id: 2, roles: ["root"], organizations: [{ id: 3 }] });
+    expect(users[1].roles).toEqual([]);
+    await expect(resolve(users, { roles, organizations: async () => new Map() }))
+      .rejects.toThrow("identity_native_organization_candidate_missing");
   });
 
   it("rolls back the snapshot on a native role error", async () => {
@@ -107,10 +152,10 @@ describe("managed identity accounts and shadow memberships", () => {
     expect(calls[1]).toContain("CONSISTENT SNAPSHOT, READ ONLY");
     expect(calls.slice(-2)).toEqual(["commit", "release"]);
     expect(calls.filter(q => /^(SELECT|SHOW)/.test(q)).length).toBeLessThanOrEqual(6);
-    expect(page.users.map(item => item.identity.legacyUserId)).toEqual(ids);
+    expect(page.users.map(item => item.id)).toEqual(ids);
     expect(page.users.at(-1)).toMatchObject({ roles: ["manager", "user"], organizations: [] });
     if (size > 1) expect(page.users.at(-2)).toMatchObject({
-      roles: [], organizations: [{ organizationId: 3, metadata: { legacyTitle: "School" } }]
+      roles: [], organizations: [{ id: 3, name: "3", title: "School" }]
     });
   });
 
@@ -120,7 +165,7 @@ describe("managed identity accounts and shadow memberships", () => {
     expect(await repository.readManagedUserDetail(2)).toBeNull();
     expect(calls.some(q => q.includes("memberships_shadow"))).toBe(false);
     expect(await fixture(1, { missing: true }).repository.readManagedUserDetail(1)).toMatchObject({
-      identity: { legacyUserId: 1 }, roles: [], organizations: []
+      id: 1, roles: [], organizations: []
     });
   });
 

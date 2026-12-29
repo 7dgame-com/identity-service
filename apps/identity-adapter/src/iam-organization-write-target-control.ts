@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 
+// Protected subjects have no native organization candidate. Both the writer and
+// the compatible read model keep these memberships on their original projection.
+export function isProtectedOrganizationSubject(user: { username: string | null; roles: string[] }): boolean {
+  return user.username?.trim().toLowerCase() === "root"
+    || user.roles.some(role => role.trim().toLowerCase() === "root");
+}
+
 export interface IdentityNativeOrganizationWriteTargetConfig {
   organizationWriteRolloutMode: "off" | "allowlist" | "percentage" | "full";
   organizationWriteRolloutAllowlist: string;

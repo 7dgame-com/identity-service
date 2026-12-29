@@ -65,8 +65,8 @@ describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transa
     await repo.upsertIdentityUserShadow(user(id, username), { roles: ["user", "manager"], organizations: [school, org(2)] });
     const page = await repo.readManagedUserPage({ page: 1, pageSize: 20, search: username });
     expect(page).toMatchObject({ total: 1, users: [{
-      identity: { username, legacyUserId: id }, roles: ["manager", "user"],
-      organizations: [{ organizationId: 2 }, { organizationId: 4, metadata: school.metadata }]
+      username, id, roles: ["manager", "user"],
+      organizations: [{ id: 2 }, { id: 4, name: school.metadata.legacyName, title: school.metadata.legacyTitle }]
     }] });
     expect(await repo.readManagedUserDetail(id)).toEqual(page.users[0]);
     await repo.upsertIdentityUserShadow({ ...user(id, username), status: "inactive" });

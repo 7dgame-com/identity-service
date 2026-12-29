@@ -1,3 +1,4 @@
+import { nullableNumber, readOrganizationCandidates } from "./organization-candidate-reader.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
@@ -384,36 +385,14 @@ export class IamOrganizationWriteRepository implements OnModuleDestroy {
     });
   }
 
-  async candidateForLegacyUser(legacyUserId: number): Promise<OrganizationCandidateSnapshot | null> {
+  async candidatesForLegacyUsers(ids: number[]): Promise<Map<number, LegacyOrganization[]>> {
     const pool = this.requirePool();
-    const [snapshots] = await pool.execute<RowDataPacket[]>(
-      `SELECT legacy_user_id AS legacyUserId
-         FROM identity_organization_membership_snapshots
-        WHERE legacy_user_id = ? LIMIT 1`,
-      [legacyUserId]
-    );
-    if (!snapshots[0]) return null;
-    const [rows] = await pool.execute<RowDataPacket[]>(
-      `SELECT o.legacy_organization_id AS id, o.name, o.title,
-              JSON_UNQUOTE(JSON_EXTRACT(o.metadata, '$.legacyCreatedAt')) AS createdAt,
-              JSON_UNQUOTE(JSON_EXTRACT(o.metadata, '$.legacyUpdatedAt')) AS updatedAt
-         FROM identity_organization_memberships_candidate m
-         JOIN identity_organizations_candidate o
-           ON o.identity_organization_id = m.identity_organization_id
-        WHERE m.legacy_user_id = ?
-        ORDER BY o.legacy_organization_id ASC`,
-      [legacyUserId]
-    );
-    return {
-      legacyUserId,
-      organizations: rows.map((row) => ({
-        id: Number(row.id),
-        name: String(row.name),
-        title: String(row.title),
-        createdAt: nullableNumber(row.createdAt),
-        updatedAt: nullableNumber(row.updatedAt)
-      }))
-    };
+    return readOrganizationCandidates(ids, async (sql, params) => (await pool.query<RowDataPacket[]>(sql, params))[0]);
+  }
+
+  async candidateForLegacyUser(legacyUserId: number): Promise<OrganizationCandidateSnapshot | null> {
+    const organizations = (await this.candidatesForLegacyUsers([legacyUserId])).get(legacyUserId);
+    return organizations ? { legacyUserId, organizations } : null;
   }
 
   async candidateOrganizationsByLegacyIds(legacyOrganizationIds: number[]): Promise<LegacyOrganization[]> {
@@ -748,10 +727,5 @@ function strictNullableString(value: unknown, field: string): string | null {
 function strictFullFingerprint(value: unknown, field: string): string {
   if (typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) return value;
   throw new Error(`Invalid organization write operation ${field}: expected full hexadecimal fingerprint`);
-}
-function nullableNumber(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
 }
 function dateString(value: unknown): string | null { return value instanceof Date ? value.toISOString() : typeof value === "string" ? value : null; }

@@ -19,7 +19,8 @@ import { EmailChangeTokenError, EmailChangeTokenRepository } from "../src/email-
 import { EmailDeliveryService } from "../src/email-delivery.service.js";
 import { EmailVerificationChallengeError, EmailVerificationChallengeRepository } from "../src/email-verification-challenge.repository.js";
 import { IamRepository } from "../src/iam.repository.js";
-import type { ManagedRoleResolver } from "../src/managed-role-policy.js";
+import type { ManagedUserResolver } from "../src/managed-membership-policy.js";
+import { toManagedUser } from "../src/managed-identity-snapshot.js";
 import { createIamPermissionPolicySnapshot } from "../src/iam-permission-model.js";
 import { loadConfig } from "../src/config.js";
 import { IdentitySessionRepository, InvalidRefreshTokenError } from "../src/identity-session.repository.js";
@@ -769,22 +770,27 @@ class FakeIamRepository {
     return this.identityUsers.get(legacyUserId) ?? null;
   }
 
-  async readManagedUserDetail(id: number, resolveRoles?: ManagedRoleResolver) {
+  async readManagedUserDetail(id: number, resolveUsers?: ManagedUserResolver) {
     const identity = await this.getIdentityUserByLegacyId(id);
     if (!identity) return null;
     const roles = (await this.listRoleAssignmentsShadow(id)).map(row => row.roleName);
-    const native = await resolveRoles?.([{ id, roles }], (ids, checksum) => this.listManagedRoles(ids, checksum));
-    return {
+    const user = toManagedUser({
       id,
       identity,
-      roles: native?.get(id) ?? roles,
+      roles,
       organizations: await this.listOrganizationMembershipsShadow(id)
-    };
+    });
+    if (!resolveUsers) return user;
+    const [result] = await resolveUsers([user], {
+      roles: (ids, checksum) => this.listManagedRoles(ids, checksum),
+      organizations: async () => new Map()
+    });
+    return result;
   }
 
-  async readManagedUserPage(input: Parameters<FakeIamRepository["listManagedUsers"]>[0], resolveRoles?: ManagedRoleResolver) {
+  async readManagedUserPage(input: Parameters<FakeIamRepository["listManagedUsers"]>[0], resolveUsers?: ManagedUserResolver) {
     const result = await this.listManagedUsers(input);
-    const users = await Promise.all(result.users.map(row => this.readManagedUserDetail(row.legacyUserId, resolveRoles)));
+    const users = await Promise.all(result.users.map(row => this.readManagedUserDetail(row.legacyUserId, resolveUsers)));
     return { ...result, users };
   }
 

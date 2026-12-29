@@ -6,7 +6,7 @@ interface RoleSubject {
   roles: string[];
 }
 
-type ReadRoles = (ids: number[], checksum: string) => Promise<Map<number, string[]>>;
+export type ReadRoles = (ids: number[], checksum: string) => Promise<Map<number, string[]>>;
 export type ManagedRoleResolver = (users: RoleSubject[], read: ReadRoles) => Promise<Map<number, string[]>>;
 
 // Return only overrides. A missing map entry keeps the original role projection.

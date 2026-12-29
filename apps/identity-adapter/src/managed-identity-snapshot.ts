@@ -1,3 +1,5 @@
+import { legacyAccountStatus } from "./account-status.js";
+import type { LegacyOrganization, LegacyUserReadModel } from "./legacy-identity.reader.js";
 import type { RowDataPacket } from "mysql2/promise";
 import type { IdentityUserRow, IdentityOrganizationShadowRow } from "./iam.repository.js";
 
@@ -50,4 +52,65 @@ export async function attachManagedMemberships(
     }
   }
   return [...accounts.values()];
+}
+
+export function toManagedUser(account: ManagedIdentityAccount): LegacyUserReadModel {
+  const { identity, id: legacyUserId, roles } = account;
+  const metadata = recordMetadata(identity.metadata);
+  const organizations = account.organizations.map(toLegacyOrganization);
+
+  return {
+    id: legacyUserId,
+    username: identity.username,
+    email: identity.email,
+    status: legacyAccountStatus(identity.status),
+    nickname: stringOrNull(metadata.legacyNickname),
+    emailVerifiedAt: numberOrNull(metadata.legacyEmailVerifiedAt),
+    createdAt: numberOrNull(metadata.legacyCreatedAt) ?? secondsFromIso(identity.createdAt),
+    updatedAt: numberOrNull(metadata.legacyUpdatedAt) ?? secondsFromIso(identity.updatedAt),
+    userInfo: metadata.legacyUserInfo ?? null,
+    roles,
+    organizations,
+    source: "legacy"
+  };
+}
+
+function toLegacyOrganization(organization: ManagedIdentityAccount["organizations"][number]): LegacyOrganization {
+  const metadata = recordMetadata(organization.metadata);
+  return {
+    id: organization.organizationId,
+    name: stringOrNull(metadata.legacyName) ?? String(organization.organizationId),
+    title: stringOrNull(metadata.legacyTitle) ?? String(organization.organizationId),
+    createdAt: numberOrNull(metadata.legacyCreatedAt),
+    updatedAt: numberOrNull(metadata.legacyUpdatedAt)
+  };
+}
+
+function secondsFromIso(value: string | null): number | null {
+  if (!value) {
+    return null;
+  }
+
+  const milliseconds = Date.parse(value);
+  return Number.isFinite(milliseconds) ? Math.floor(milliseconds / 1000) : null;
+}
+
+function numberOrNull(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+
+  return null;
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+function recordMetadata(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }

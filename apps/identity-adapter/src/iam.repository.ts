@@ -1,7 +1,8 @@
 import { emptyShadowSnapshot, readShadowPages, type ShadowScope } from "./iam-shadow-snapshot.js";
 import { identityAccountStatus } from "./account-status.js";
-import { attachManagedMemberships, type ManagedIdentityAccount } from "./managed-identity-snapshot.js";
-import type { ManagedRoleResolver } from "./managed-role-policy.js";
+import { attachManagedMemberships, toManagedUser } from "./managed-identity-snapshot.js";
+import type { ManagedUserResolver } from "./managed-membership-policy.js";
+import { readOrganizationCandidates } from "./organization-candidate-reader.js";
 import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
@@ -232,29 +233,31 @@ export class IamRepository implements OnModuleDestroy {
       { mode: "snapshot" });
   }
 
-  async readManagedUserDetail(legacyUserId: number, resolveRoles?: ManagedRoleResolver): Promise<ManagedIdentityAccount | null> {
+  async readManagedUserDetail(legacyUserId: number, resolveUsers?: ManagedUserResolver) {
     return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
       const user = await this.findIdentityUser(legacyUserId, connection);
       if (!user || user.legacyUserId === null) return null;
-      const [account] = await this.managedMemberships([user], connection, resolveRoles);
+      const [account] = await this.managedMemberships([user], connection, resolveUsers);
       return account;
     }, { mode: "snapshot" });
   }
 
-  async readManagedUserPage(input: IdentityManagedUserListInput, resolveRoles?: ManagedRoleResolver) {
+  async readManagedUserPage(input: IdentityManagedUserListInput, resolveUsers?: ManagedUserResolver) {
     return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
       const page = await this.findManagedUsers(input, connection);
-      return { ...page, users: await this.managedMemberships(page.users, connection, resolveRoles) };
+      return { ...page, users: await this.managedMemberships(page.users, connection, resolveUsers) };
     }, { mode: "snapshot" });
   }
 
-  private async managedMemberships(users: IdentityUserRow[], connection: PoolConnection, resolveRoles?: ManagedRoleResolver) {
-    const accounts = await attachManagedMemberships(users, (sql, params) => this.query(sql, params, connection), parseJsonMaybe);
-    if (resolveRoles && accounts.length) {
-      const overrides = await resolveRoles(accounts, (ids, checksum) => this.listManagedRoles(ids, checksum, connection));
-      for (const account of accounts) account.roles = overrides.get(account.id) ?? account.roles;
-    }
-    return accounts;
+  private async managedMemberships(users: IdentityUserRow[], connection: PoolConnection, resolveUsers?: ManagedUserResolver) {
+    const read = (sql: string, params: unknown[]) => this.query<RowDataPacket[]>(sql, params, connection);
+    const accounts = await attachManagedMemberships(users, read, parseJsonMaybe);
+    const profiles = accounts.map(toManagedUser);
+    if (!resolveUsers || !profiles.length) return profiles;
+    return resolveUsers(profiles, {
+      roles: (ids, checksum) => this.listManagedRoles(ids, checksum, connection),
+      organizations: ids => readOrganizationCandidates(ids, read)
+    });
   }
 
   async listManagedRoles(

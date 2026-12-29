@@ -30,7 +30,8 @@ import {
 } from "./iam-organization-write.repository.js";
 import {
   identityNativeOrganizationWriteTargetDecision,
-  identityNativeOrganizationWriteTargetScope
+  identityNativeOrganizationWriteTargetScope,
+  isProtectedOrganizationSubject
 } from "./iam-organization-write-target-control.js";
 import { IamRepository, type IdentityUserRow } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
@@ -2237,10 +2238,6 @@ function alignmentSummary(value: OrganizationAlignment) {
   };
 }
 
-function isProtectedOrganizationSubject(user: LegacyUserReadModel): boolean {
-  return user.username?.trim().toLowerCase() === "root" ||
-    user.roles.some((role) => role.trim().toLowerCase() === "root");
-}
 function sameIds(left: number[], right: number[]): boolean { return left.length === right.length && [...left].sort((a, b) => a - b).every((id, index) => id === [...right].sort((a, b) => a - b)[index]); }
 function clientIdempotencyKey(headers: PluginUserWriteRequest["headers"]): string | null {
   const primary = firstHeader(headers["idempotency-key"])?.trim() ?? null;

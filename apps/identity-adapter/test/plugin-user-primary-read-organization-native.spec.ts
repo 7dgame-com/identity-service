@@ -1,3 +1,4 @@
+import type { ManagedUserResolver } from "../src/managed-membership-policy.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PluginUserPrimaryReadService } from "../src/plugin-user-primary-read.service.js";
 import type { LegacyOrganization, LegacyUserReadModel } from "../src/legacy-identity.reader.js";
@@ -32,7 +33,7 @@ describe("plugin-user Identity-native organization read ownership", () => {
         organizations: [{ id: 2, name: "candidate", title: "Candidate" }]
       }
     });
-    expect(fixture.organizationRepository.candidateForLegacyUser).toHaveBeenCalledWith(24);
+    expect(fixture.organizationRepository.candidatesForLegacyUsers).toHaveBeenCalledWith([24]);
   });
 
   it("keeps unowned targets on their existing Legacy organization response", async () => {
@@ -40,7 +41,7 @@ describe("plugin-user Identity-native organization read ownership", () => {
     const result = await fixture.service.getUserById(25, claims());
 
     expect(result.data?.organizations).toEqual([organization(1, "legacy", "Legacy")]);
-    expect(fixture.organizationRepository.candidateForLegacyUser).not.toHaveBeenCalled();
+    expect(fixture.organizationRepository.candidatesForLegacyUsers).not.toHaveBeenCalled();
   });
 
   it("keeps an owned protected root on its read-only Legacy organizations without requiring a candidate", async () => {
@@ -54,7 +55,7 @@ describe("plugin-user Identity-native organization read ownership", () => {
 
     expect(result.data?.organizations).toEqual([organization(1, "legacy", "Legacy")]);
     expect(result.data?.roles).toEqual(["root"]);
-    expect(fixture.organizationRepository.candidateForLegacyUser).not.toHaveBeenCalled();
+    expect(fixture.organizationRepository.candidatesForLegacyUsers).not.toHaveBeenCalled();
   });
 
   it("keeps the compatible user list available when it contains a protected root without a candidate", async () => {
@@ -72,7 +73,7 @@ describe("plugin-user Identity-native organization read ownership", () => {
 
     expect(result.data.users).toHaveLength(1);
     expect(result.data.users[0]?.organizations).toEqual([organization(1, "legacy", "Legacy")]);
-    expect(fixture.organizationRepository.candidateForLegacyUser).not.toHaveBeenCalled();
+    expect(fixture.organizationRepository.candidatesForLegacyUsers).not.toHaveBeenCalled();
   });
 
   it("fails closed for an owned target when its Identity candidate is missing", async () => {
@@ -80,6 +81,19 @@ describe("plugin-user Identity-native organization read ownership", () => {
 
     await expect(fixture.service.getUserById(24, claims()))
       .rejects.toThrow("identity_native_organization_candidate_missing");
+  });
+
+  it.each([
+    { username: " Root ", roles: ["user"] },
+    { username: "protected", roles: ["user", " ROOT "] }
+  ])("keeps protected accounts available in Identity primary mode for $username", async profile => {
+    process.env.IDENTITY_PLUGIN_USER_PRIMARY_READ_ENABLED = "true";
+    process.env.IDENTITY_PLUGIN_USER_PRIMARY_READ_MODE = "full";
+    const fixture = createFixture({ ...profile, candidateMissing: true });
+    const result = await fixture.service.getUserById(24, claims());
+    expect(result.source).toBe("identity-db");
+    expect(result.data?.organizations).toEqual([organization(1, "legacy", "Legacy")]);
+    expect(fixture.organizationRepository.candidatesForLegacyUsers).not.toHaveBeenCalled();
   });
 });
 
@@ -112,14 +126,21 @@ function createFixture(input: {
       totalPages: 1
     }))
   };
-  const iamRepository = {
-    listRoleAssignmentsShadow: vi.fn(async () => (input.roles ?? ["user"]).map((roleName) => ({ roleName })))
-  };
   const organizationRepository = {
     isConfigured: vi.fn(() => true),
-    candidateForLegacyUser: vi.fn(async () => input.candidateMissing
-      ? null
-      : { legacyUserId: 24, organizations: [organization(2, "candidate", "Candidate")] })
+    candidatesForLegacyUsers: vi.fn(async (ids: number[]) => input.candidateMissing
+      ? new Map<number, LegacyOrganization[]>()
+      : new Map(ids.map(id => [id, [organization(2, "candidate", "Candidate")]])))
+  };
+  const iamRepository = {
+    isConfigured: () => true,
+    readManagedUserDetail: async (id: number, resolve: ManagedUserResolver) => {
+      const [result] = await resolve([managedUser(id)], {
+        roles: async () => new Map(),
+        organizations: organizationRepository.candidatesForLegacyUsers
+      });
+      return result;
+    }
   };
   return {
     service: new PluginUserPrimaryReadService(

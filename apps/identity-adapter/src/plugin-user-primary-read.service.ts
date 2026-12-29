@@ -1,20 +1,16 @@
 import { createHash } from "node:crypto";
 import { Injectable, Logger, ServiceUnavailableException } from "@nestjs/common";
-import { legacyAccountStatus } from "./account-status.js";
 import { loadConfig } from "./config.js";
 import { identityNativeRoleWriteTargetDecision } from "./iam-role-write-target-control.js";
 import { IamOrganizationWriteRepository } from "./iam-organization-write.repository.js";
-import { identityNativeOrganizationWriteTargetDecision } from "./iam-organization-write-target-control.js";
 import { IamRepository } from "./iam.repository.js";
-import { managedRoleResolver } from "./managed-role-policy.js";
-import type { ManagedIdentityAccount } from "./managed-identity-snapshot.js";
+import { managedUserResolver } from "./managed-membership-policy.js";
 import { VerifiedAccessToken } from "./jwt-issuer.service.js";
 import {
   LegacyIdentityReader,
   LegacyAuditMember,
   LegacyManagedUserListInput,
   LegacyManagedUserListResult,
-  LegacyOrganization,
   LegacyUserReadModel
 } from "./legacy-identity.reader.js";
 
@@ -185,46 +181,16 @@ export class PluginUserPrimaryReadService {
     }
   }
 
-  private async identityUserById(id: number): Promise<LegacyUserReadModel | null> {
-    const account = await this.repository.readManagedUserDetail(id, managedRoleResolver(this.config.iam, "shadow"));
-    return account ? this.toManagedUser(account) : null;
+  private resolveMemberships(source: "legacy" | "shadow") {
+    return managedUserResolver(this.config.iam, source, () => !!this.organizationRepository?.isConfigured());
   }
 
-  private async identityUserList(input: LegacyManagedUserListInput): Promise<LegacyManagedUserListResult> {
-    const result = await this.repository.readManagedUserPage(input, managedRoleResolver(this.config.iam, "shadow"));
-    const users = await Promise.all(result.users.map((user) => this.toManagedUser(user)));
-
-    return {
-      users,
-      page: result.page,
-      pageSize: result.pageSize,
-      total: result.total,
-      totalPages: result.totalPages
-    };
+  private identityUserById(id: number): Promise<LegacyUserReadModel | null> {
+    return this.repository.readManagedUserDetail(id, this.resolveMemberships("shadow"));
   }
 
-  private async toManagedUser(account: ManagedIdentityAccount): Promise<LegacyUserReadModel> {
-    const { identity, id: legacyUserId, roles } = account;
-    const metadata = recordMetadata(identity.metadata);
-    const organizations = await this.authoritativeOrganizations(
-      legacyUserId,
-      account.organizations.map(toLegacyOrganization)
-    );
-
-    return {
-      id: legacyUserId,
-      username: identity.username,
-      email: identity.email,
-      status: legacyAccountStatus(identity.status),
-      nickname: stringOrNull(metadata.legacyNickname),
-      emailVerifiedAt: numberOrNull(metadata.legacyEmailVerifiedAt),
-      createdAt: numberOrNull(metadata.legacyCreatedAt) ?? secondsFromIso(identity.createdAt),
-      updatedAt: numberOrNull(metadata.legacyUpdatedAt) ?? secondsFromIso(identity.updatedAt),
-      userInfo: metadata.legacyUserInfo ?? null,
-      roles,
-      organizations,
-      source: "legacy"
-    };
+  private identityUserList(input: LegacyManagedUserListInput): Promise<LegacyManagedUserListResult> {
+    return this.repository.readManagedUserPage(input, this.resolveMemberships("shadow"));
   }
 
   private async withAuthoritativeRoles(user: LegacyUserReadModel | null): Promise<LegacyUserReadModel | null> {
@@ -233,41 +199,11 @@ export class PluginUserPrimaryReadService {
     return result;
   }
 
-  private async withAuthoritativeUsers(users: LegacyUserReadModel[]): Promise<LegacyUserReadModel[]> {
-    const resolveRoles = managedRoleResolver(this.config.iam, "legacy");
-    const overrides = await resolveRoles(users, (ids, checksum) => this.repository.listManagedRoles(ids, checksum));
-    return Promise.all(users.map(async user => {
-      const roles = overrides.get(user.id) ?? user.roles;
-      // Protected subjects have no organization candidate. Keep the Legacy projection.
-      const organizations = isProtectedOrganizationReadSubject(user, roles)
-        ? user.organizations
-        : await this.authoritativeOrganizations(user.id, user.organizations);
-      return { ...user, roles, organizations };
-    }));
-  }
-
-  private async authoritativeOrganizations(
-    legacyUserId: number,
-    fallback: LegacyOrganization[]
-  ): Promise<LegacyOrganization[]> {
-    const iam = this.config.iam;
-    const decision = identityNativeOrganizationWriteTargetDecision(iam, legacyUserId);
-    if (
-      iam.organizationWriteMode !== "identity-native" ||
-      !iam.organizationWriteRouteIntegrationEnabled ||
-      !iam.organizationWriteIdentityNativeExecutionEnabled ||
-      !decision.owned
-    ) {
-      return fallback;
-    }
-    if (!this.organizationRepository?.isConfigured()) {
-      throw new Error("identity_native_organization_repository_not_configured");
-    }
-    const candidate = await this.organizationRepository.candidateForLegacyUser(legacyUserId);
-    if (!candidate) {
-      throw new Error("identity_native_organization_candidate_missing");
-    }
-    return candidate.organizations;
+  private withAuthoritativeUsers(users: LegacyUserReadModel[]): Promise<LegacyUserReadModel[]> {
+    return this.resolveMemberships("legacy")(users, {
+      roles: (ids, checksum) => this.repository.listManagedRoles(ids, checksum),
+      organizations: ids => this.organizationRepository!.candidatesForLegacyUsers(ids)
+    });
   }
 
   private async withAuthoritativeListRoles(result: LegacyManagedUserListResult): Promise<LegacyManagedUserListResult> {
@@ -538,51 +474,6 @@ function serializeComparableUser(user: LegacyUserReadModel | undefined) {
       title: organization.title
     }))
   };
-}
-
-function isProtectedOrganizationReadSubject(user: LegacyUserReadModel, roles: string[]): boolean {
-  return user.username?.trim().toLowerCase() === "root"
-    || roles.some((role) => role.trim().toLowerCase() === "root");
-}
-
-function toLegacyOrganization(organization: ManagedIdentityAccount["organizations"][number]): LegacyOrganization {
-  const metadata = recordMetadata(organization.metadata);
-  return {
-    id: organization.organizationId,
-    name: stringOrNull(metadata.legacyName) ?? String(organization.organizationId),
-    title: stringOrNull(metadata.legacyTitle) ?? String(organization.organizationId),
-    createdAt: numberOrNull(metadata.legacyCreatedAt),
-    updatedAt: numberOrNull(metadata.legacyUpdatedAt)
-  };
-}
-
-function secondsFromIso(value: string | null): number | null {
-  if (!value) {
-    return null;
-  }
-
-  const milliseconds = Date.parse(value);
-  return Number.isFinite(milliseconds) ? Math.floor(milliseconds / 1000) : null;
-}
-
-function numberOrNull(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-
-  return null;
-}
-
-function stringOrNull(value: unknown): string | null {
-  return typeof value === "string" && value.trim() !== "" ? value : null;
-}
-
-function recordMetadata(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 function splitCsv(value: string): string[] {
