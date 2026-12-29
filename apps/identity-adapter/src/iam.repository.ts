@@ -133,6 +133,9 @@ export interface IdentityUserShadowInput {
   email: string | null;
   status: string;
   metadata: Record<string, unknown>;
+  // Only a partial management update distinguishes omitted account columns
+  // from an explicit clear. Reconciliation supplies a complete snapshot.
+  patch?: { username: boolean; email: boolean; status: boolean };
 }
 
 export interface IdentityUserProfileShadowInput {

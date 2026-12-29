@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import mysql, { type Connection } from "mysql2/promise";
 import { describe, expect, it } from "vitest";
 import { IamRepository } from "../src/iam.repository.js";
+import { planPluginUserIdentityShadow } from "../src/plugin-user-write-identity-shadow.js";
 import { mysqlServerKey } from "../src/mysql-server-key.js";
 import { safeMysqlTestTarget } from "./mysql-test-target.js";
 
@@ -35,6 +36,38 @@ function user(id: number, username = "original") {
 const org = (organizationId: number) => ({ organizationId, organizationRole: "member", metadata: {} });
 
 describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transactions", () => {
+  it("patches confirmed account fields without losing profile data or reactivating a disabled user", () => withSubject(async (repo, id) => {
+    const profile = { nickname: "personal", info: { nested: [null, 1] } };
+    const account = { ...user(id, "original"), email: "before@example.test", status: "inactive" };
+    await repo.upsertIdentityUserShadow({
+      ...account, metadata: {
+        profile, legacyNickname: "old", legacyCreatedAt: 123, legacyUpdatedAt: 234, legacyEmailVerifiedAt: 456,
+        legacyUserInfo: { nested: [null, 2] }, evidence: { stale: "old operation" }
+      }
+    });
+    const update = async (data: object) => {
+      const [change] = planPluginUserIdentityShadow({
+        route: "update-user", requestBody: { id }, legacyStatus: 200, legacyBody: { code: 0, data: { id, ...data } }
+      }).writes;
+      await repo.upsertIdentityUserShadow(change, { plugin: { status: change.status, metadata: {} } });
+      return repo.readManagedUserDetail(id);
+    };
+    expect(await update({ nickname: "new" })).toMatchObject({
+      username: "original", nickname: "new", status: 0, email: account.email, emailVerifiedAt: 456,
+      createdAt: 123, updatedAt: 234, userInfo: { nested: [null, 2] }
+    });
+    expect((await repo.listSubjectMaps(account.identityUserId)).find(row => row.subjectType === "plugin_user")?.status).toBe("inactive");
+    expect((await repo.getIdentityUserByLegacyId(id))?.metadata).toMatchObject({ profile, evidence: { id, nickname: "new" } });
+    expect((await repo.getIdentityUserByLegacyId(id))?.metadata).not.toHaveProperty("evidence.stale");
+    expect(await update({ email: account.email })).toMatchObject({ emailVerifiedAt: 456 });
+    expect(await update({ email: "BEFORE@example.test" })).toMatchObject({ email: "BEFORE@example.test", emailVerifiedAt: null });
+    expect(await update({ email: null, status: 0, nickname: null, updated_at: 555 })).toMatchObject({
+      email: null, status: 0, nickname: null, createdAt: 123, updatedAt: 555
+    });
+    expect(await update({ status: 10 })).toMatchObject({ username: "original", status: 10, email: null });
+    expect((await repo.getIdentityUserByLegacyId(id))?.metadata).toMatchObject({ profile });
+  }));
+
   it("uses just candidate roles for the requested policy and subject, in item order", () => withSubject(async (repo, id, db) => {
     const subject = "legacy:" + id;
     const checksum = "b".repeat(64);

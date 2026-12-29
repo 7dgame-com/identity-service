@@ -37,19 +37,44 @@ function identityShadowInputFromRecord(
   const record = { ...submitted, ...returned };
   if (route === "delete-user" && !Object.keys(returned).length) record.status = "inactive";
   const status = statusForRoute(route, submitted.status, returned.status);
+  const patch = route === "update-user" ? {
+    username: ["username", "name", "account"].some(key => Object.hasOwn(record, key)),
+    email: Object.hasOwn(record, "email"),
+    status: Object.hasOwn(record, "status")
+  } : undefined;
   return {
     identityUserId: "legacy:" + legacyUserId,
     legacyUserId,
     username: stringField(record, ["username", "name", "account"]),
     email: stringField(record, ["email"]),
     status,
+    ...(patch ? { patch } : {}),
     metadata: {
       source: "plugin-user-dual-write",
       route,
       legacyStatus,
+      ...managedProfileFields(route, record, returned),
       evidence: redactPluginUserWriteEvidence(record)
     }
   };
+}
+
+function managedProfileFields(route: PluginUserWriteRoute, record: UserReceipt["submitted"], returned: UserReceipt["returned"]) {
+  const fields: Record<string, unknown> = {};
+  if (route === "delete-user") return fields;
+  // Compact batch receipts have no nickname. Match the account conversion
+  // there, but use the authoritative value when the server returns one.
+  if (Object.hasOwn(returned, "nickname")) {
+    fields.legacyNickname = typeof returned.nickname === "string" ? returned.nickname : null;
+  } else if (Object.hasOwn(record, "nickname")) {
+    fields.legacyNickname = typeof record.nickname === "string" ? record.nickname.trim() || null : null;
+  }
+  for (const [key, field] of [["created_at", "legacyCreatedAt"], ["updated_at", "legacyUpdatedAt"]]) {
+    const raw = returned[key];
+    const value = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) fields[field] = value;
+  }
+  return fields;
 }
 
 function statusForRoute(route: PluginUserWriteRoute, submitted: unknown, returned: unknown): IdentityAccountStatus {

@@ -2,6 +2,20 @@ import { describe, expect, it } from "vitest";
 import { planPluginUserIdentityShadow } from "../src/plugin-user-write-identity-shadow.js";
 
 describe("plugin account status projection", () => {
+  it("takes nickname and timestamps from the confirmed account without trusting submitted timestamps", () => {
+    const plan = planPluginUserIdentityShadow({
+      route: "update-user", requestBody: { id: 7, nickname: "raw", created_at: 8, updated_at: 9 }, legacyStatus: 200,
+      legacyBody: { code: 0, data: { id: 7, nickname: " saved ", created_at: "100", updated_at: 200 } }
+    });
+    expect(plan.writes[0].metadata).toMatchObject({ legacyNickname: " saved ", legacyCreatedAt: 100, legacyUpdatedAt: 200 });
+    const batch = planPluginUserIdentityShadow({
+      route: "batch-create-users", requestBody: { users: [{ username: "a", nickname: "  学员  ", created_at: 123 }] },
+      legacyStatus: 200, legacyBody: { code: 0, data: { results: [{ index: 0, id: 7, success: true }] } }
+    });
+    expect(batch.writes[0].metadata.legacyNickname).toBe("学员");
+    expect(batch.writes[0].metadata).not.toHaveProperty("legacyCreatedAt");
+  });
+
   it("uses the main API defaults and numeric conversion when batch receipts omit status", () => {
     const statuses = [10, "10", 0, "0", 9, "9", null, undefined, " 10 ", " 0 ", 1, -1, "active", ""];
     const users = statuses.map((status, index) => ({ username: "user" + index, status }));
