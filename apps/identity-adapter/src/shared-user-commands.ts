@@ -11,6 +11,7 @@ import { directRoles, directRolesByUser } from "./legacy-role-assignments.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
+import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
 export { authorizeSharedPermission };
@@ -82,7 +83,8 @@ async function managed(conn: PoolConnection, user: SharedUserRow, roles: string[
 async function updateProfile({ conn, actor, roles, body }: Context): Promise<Result> {
   const badProfile = () => httpError(400, "用户资料无效");
   const nickname = body.nickname === undefined ? actor.nickname : body.nickname;
-  if (nickname !== null && (typeof nickname !== "string" || [...nickname].length > 255)) return badProfile();
+  if (nickname !== null && typeof nickname !== "string") return badProfile();
+  if (!await validNickname(conn, body.nickname)) return badProfile();
   const changes: Fields = {};
   if (body.info !== undefined) {
     const info = decodeProfileInfo(body.info);
@@ -170,6 +172,7 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     const errors = passwordErrors(body.password, { username, email: optional(body.email) });
     if (errors.length) return failure(400, 4003, "密码不符合要求", { errors });
     if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) return failure(409, 4002, "用户名已存在");
+    if (!await validNickname(conn, optional(body.nickname))) return invalid("昵称无效");
     try {
       const id = await insertAccount(conn, body, username, "user", ids);
       const user = await lockUser(conn, id);
@@ -182,6 +185,7 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
   }
   if (!Array.isArray(body.users) || !body.users.length || body.users.length > 100) return invalid("用户数组长度必须在 1-100 之间");
   let created = 0;
+  const acceptsNickname = nicknameValidator(conn);
   const results: Body[] = [];
   for (const [index, item] of body.users.entries()) {
     const entry: Body = item && typeof item === "object" && !Array.isArray(item) ? item : {};
@@ -195,6 +199,7 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     else if (!roleLevels.has(role) || role === "root") reject("角色无效或不允许分配 root");
     else if (roleLevels.get(role)! > highestLevel(roles)) reject("不能分配高于自身的角色");
     else if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) reject("用户名已存在");
+    else if (!await acceptsNickname(optional(entry.nickname))) reject("昵称无效");
     else {
       const id = await oneRow(conn, () => insertAccount(conn, entry, username, role, ids));
       if (!id) reject("创建用户失败");
@@ -231,6 +236,7 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
     if (value !== target[key]) changes[key] = value;
   }
   if ("email" in changes) changes.email_verified_at = null;
+  if (!await validNickname(conn, changes.nickname)) return invalid("昵称无效");
   if (Object.keys(changes).length) {
     changes.updated_at = now();
     await write(conn, "UPDATE user SET ? WHERE id=?", changes, target.id);
@@ -306,6 +312,7 @@ async function modifyTarget(ctx: Context, action: TargetAction): Promise<Result>
   if (!legacy) return updateAccount(ctx, target, roles);
   if (!Object.hasOwn(body, "nickname")) return httpError(400, "缺乏 nickname 数据");
   const nickname = optional(body.nickname);
+  if (!await validNickname(conn, nickname)) return httpError(400, "用户资料无效");
   await write(conn, "UPDATE user SET nickname=? WHERE id=?", nickname, id);
   await ensureProfile(conn, id);
   return success({ success: true, data: { id, username: target.username, nickname, organizations: await organizations(conn, id) } });

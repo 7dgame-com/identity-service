@@ -133,6 +133,42 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
   });
 
+  it("checks nickname storage after authorization, before changing account and profile fields", async () => {
+    const invalid = "🚲".repeat(256);
+    expect(await command(plugin + "update-user", 4, { id: 5, nickname: invalid })).toMatchObject({ status: 403 });
+    expect(await command(plugin + "update-user", 2, { id: 5, nickname: invalid }, {}, true)).toMatchObject({ status: 403 });
+    for (const nickname of [invalid, "a\ud800b", "\udc00"]) {
+      expect(await command("v1/user/update", 4, { nickname, avatar_id: 8 })).toMatchObject({
+        status: 400, body: { message: "用户资料无效" }
+      });
+      expect(await command("v1/person/update", 2, { nickname }, { id: "4" })).toMatchObject({
+        status: 400, body: { message: "用户资料无效" }
+      });
+      expect(await command(plugin + "update-user", 2, { id: 4, nickname, status: 0 })).toMatchObject({
+        status: 400, body: { code: 4001, message: "昵称无效" }
+      });
+    }
+    expect(await read("SELECT nickname,status FROM user WHERE id=4")).toEqual([{ nickname: null, status: 10 }]);
+    expect(await read("SELECT avatar_id FROM user_info WHERE user_id=4")).toEqual([{ avatar_id: null }]);
+    const nickname = "𠮷".repeat(255);
+    expect(await command("v1/user/update", 4, { nickname })).toMatchObject({ status: 200, body: { data: { userData: { nickname } } } });
+    expect(await read("SELECT nickname FROM user WHERE id=4")).toEqual([{ nickname }]);
+  });
+
+  it("keeps nickname errors local to the affected creation row", async () => {
+    const invalid = { username: "invalid-name", password, role: "user", nickname: "字".repeat(256) };
+    expect(await command(plugin + "create-user", 2, invalid)).toMatchObject({
+      status: 400, body: { code: 4001, message: "昵称无效" }
+    });
+    const result = await command(plugin + "batch-create-users", 2, {
+      users: [invalid, { ...invalid, username: "valid-name", nickname: " 🚲 " }, { ...invalid, username: "other-invalid", nickname: "\ud800" }]
+    });
+    expect(result).toMatchObject({ status: 200, body: { data: { total: 3, success: 1, failed: 2, results: [
+      { index: 0, success: false, error: "昵称无效" }, { index: 1, success: true }, { index: 2, success: false, error: "昵称无效" }
+    ] } } });
+    expect(await read("SELECT nickname FROM user WHERE username IN ('invalid-name','valid-name','other-invalid')")).toEqual([{ nickname: "🚲" }]);
+  });
+
   it("keeps role memberships and permissions on the same snapshot during reconciliation", async () => {
     const reader = new LegacyIdentityReader();
     try {
