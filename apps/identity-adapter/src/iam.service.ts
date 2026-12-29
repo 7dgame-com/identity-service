@@ -13,6 +13,7 @@ import { loadConfig } from "./config.js";
 import { decideIamAuthorization, decideIamAuthzRead, iamAuthzReadiness } from "./iam-authz-read-control.js";
 import { IamReconciliationItemInput, IamReconciliationRunRow, IamRepository } from "./iam.repository.js";
 import { reconciliationCounts, reconciliationPassed } from "./iam-reconciliation-result.js";
+import type { ShadowIdentity } from "./iam-shadow-snapshot.js";
 import { calculateEffectivePermissions, compilePermissionPolicy, createIamPermissionPolicySnapshot } from "./iam-permission-model.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
@@ -978,23 +979,24 @@ export class IamService implements OnApplicationBootstrap {
     scopes: IamReconciliationScope[]
   ): Promise<IamReconciliationItemInput[]> {
     const items: IamReconciliationItemInput[] = [];
-    const permissionsByUser = scopes.includes("permission") && users.length
-      ? await this.legacyReader.withRbacSnapshot(view => view.subjects(users.map(user => user.id)))
+    const ids = users.map(user => user.id);
+    const permissionsByUser = scopes.includes("permission") && ids.length
+      ? await this.legacyReader.withRbacSnapshot(view => view.subjects(ids))
       : null;
+    const snapshot = await this.repository.readShadowSnapshot(ids, scopes);
     for (const user of users) {
-      const identity = await this.repository.getIdentityUserByLegacyId(user.id);
+      const identity = snapshot.users.get(user.id) ?? null;
       const identityUserId = identity?.id ?? identityUserIdForLegacy(user.id);
 
       if (scopes.includes("user")) {
         items.push(...this.compareUser(runKey, user, identity));
       }
       if (scopes.includes("role")) {
-        const shadowRoles = await this.repository.listRoleAssignmentsShadow(user.id);
         items.push(
           ...this.compareSet(runKey, "role", user, identityUserId, {
             fieldPath: "roles",
             legacyValues: user.roles,
-            identityValues: shadowRoles.map((role) => role.roleName),
+            identityValues: snapshot.roles.get(user.id) ?? [],
             severity: "p1",
             message: "Legacy roles and identity shadow roles differ."
           })
@@ -1014,24 +1016,19 @@ export class IamService implements OnApplicationBootstrap {
         );
       }
       if (scopes.includes("organization")) {
-        const shadowOrganizations = await this.repository.listOrganizationMembershipsShadow(user.id);
         items.push(
           ...this.compareSet(runKey, "organization", user, identityUserId, {
             fieldPath: "organizations",
             legacyValues: user.organizations.map((organization) => String(organization.id)),
-            identityValues: shadowOrganizations.map((organization) => String(organization.organizationId)),
+            identityValues: snapshot.organizations.get(user.id) ?? [],
             severity: "p1",
             message: "Legacy organizations and identity shadow organizations differ."
           })
         );
       }
       if (scopes.includes("plugin")) {
-        const subjectMaps = await this.repository.listSubjectMaps(identity?.id ?? identityUserId);
         const expectedSubject = `legacy:${user.id}`;
-        const hasPluginSubject = subjectMaps.some(
-          (subject) => subject.subjectType === "plugin_user" && subject.subjectId === expectedSubject && subject.status === "active"
-        );
-        if (!hasPluginSubject) {
+        if (!snapshot.plugins.has(expectedSubject)) {
           items.push(
             this.item(runKey, "plugin", "p2", user, identityUserId, "plugin.subjectMap", expectedSubject, null, {
               message: "Plugin identity subject map is missing from identity shadow data.",
@@ -1048,7 +1045,7 @@ export class IamService implements OnApplicationBootstrap {
   private compareUser(
     runKey: string,
     legacyUser: LegacyUserReadModel,
-    identity: Awaited<ReturnType<IamRepository["getIdentityUserByLegacyId"]>>
+    identity: ShadowIdentity | null
   ): IamReconciliationItemInput[] {
     const identityUserId = identity?.id ?? identityUserIdForLegacy(legacyUser.id);
     if (!identity) {

@@ -20,7 +20,7 @@ function subject() {
     isConfigured: () => true,
     createReconciliationRun: vi.fn().mockResolvedValue("fixture-attempt"),
     upsertIdentityUserShadow: vi.fn().mockResolvedValue(1),
-    getIdentityUserByLegacyId: vi.fn().mockResolvedValue(null),
+    readShadowSnapshot: vi.fn().mockResolvedValue({ users: new Map() }),
     finishReconciliationRun: vi.fn()
   };
   const service = new IamService(
@@ -33,7 +33,7 @@ describe("reconciliation failure handling", () => {
   it.each(["shadow", "comparison", "result"])("closes a failed %s stage and records confirmed work only", async stage => {
     const { repository, service } = subject();
     if (stage === "shadow") repository.upsertIdentityUserShadow.mockResolvedValueOnce(1).mockRejectedValueOnce(failure);
-    if (stage === "comparison") repository.getIdentityUserByLegacyId.mockRejectedValueOnce(failure);
+    if (stage === "comparison") repository.readShadowSnapshot.mockRejectedValueOnce(failure);
     if (stage === "result") repository.finishReconciliationRun.mockRejectedValueOnce(failure);
     await expect(service.reconcile(run)).rejects.toBe(failure);
     const failed = repository.finishReconciliationRun.mock.calls.at(-1)?.[0];
@@ -46,7 +46,7 @@ describe("reconciliation failure handling", () => {
 
   it("keeps the initiating exception if recording the failure also fails", async () => {
     const { repository, service } = subject();
-    repository.getIdentityUserByLegacyId.mockRejectedValueOnce(failure);
+    repository.readShadowSnapshot.mockRejectedValueOnce(failure);
     repository.finishReconciliationRun.mockRejectedValueOnce(new Error("secondary failure"));
     await expect(service.reconcile(run)).rejects.toBe(failure);
     expect(repository.finishReconciliationRun).toHaveBeenCalledOnce();
@@ -56,7 +56,7 @@ describe("reconciliation failure handling", () => {
     const { repository, service } = subject();
     repository.createReconciliationRun.mockRejectedValueOnce(failure);
     await expect(service.reconcile(run)).rejects.toBe(failure);
-    repository.getIdentityUserByLegacyId.mockRejectedValueOnce(failure);
+    repository.readShadowSnapshot.mockRejectedValueOnce(failure);
     await expect(service.reconcile({ ...run, dryRun: true })).rejects.toBe(failure);
     expect(repository.createReconciliationRun).toHaveBeenCalledOnce();
     expect(repository.upsertIdentityUserShadow).not.toHaveBeenCalled();

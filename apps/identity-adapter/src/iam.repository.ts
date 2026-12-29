@@ -1,3 +1,4 @@
+import { emptyShadowSnapshot, readShadowPages, type ShadowScope } from "./iam-shadow-snapshot.js";
 import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
@@ -219,6 +220,13 @@ export class IamRepository implements OnModuleDestroy {
       identityDatabaseConfigured: this.isConfigured(),
       tables: Object.fromEntries(tables)
     };
+  }
+
+  async readShadowSnapshot(userIds: readonly number[], scopes: readonly ShadowScope[]) {
+    if (!userIds.length) return emptyShadowSnapshot();
+    return withMysqlTransaction(await this.requirePool().getConnection(), connection =>
+      readShadowPages((sql, params) => this.query(sql, params, connection), userIds, scopes, parseJsonMaybe),
+      { mode: "snapshot" });
   }
 
   async getIdentityUserByLegacyId(legacyUserId: number): Promise<IdentityUserRow | null> {

@@ -131,4 +131,26 @@ describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transa
     expect((await repo.listRoleAssignmentsShadow(id)).map(row => row.roleName)).toEqual(["role-" + last]);
     expect((await repo.listOrganizationMembershipsShadow(id)).map(row => row.organizationId)).toEqual([last]);
   }), 30_000);
+
+  it("reads the actual identity mapping and only the current memberships in each audit", () => withSubject(async (repo, id, db) => {
+    const owner = randomUUID();
+    await db.execute("INSERT INTO identity_users(id, legacy_user_id) VALUES(?, ?)", [owner, id]);
+    await repo.upsertIdentityUserShadow(user(id), {
+      roles: ["first"], organizations: [org(1)], plugin: { metadata: {} }
+    });
+    const scopes = ["user", "role", "organization", "plugin"] as const;
+    const before = await repo.readShadowSnapshot([id, id], scopes);
+    await repo.upsertIdentityUserShadow(user(id, "changed"), {
+      roles: ["second"], organizations: [org(2)], plugin: { status: "inactive", metadata: {} }
+    });
+    const after = await repo.readShadowSnapshot([id], scopes);
+    expect(before.users.get(id)).toMatchObject({ id: owner, username: "original" });
+    expect(before.roles.get(id)).toEqual(["first"]);
+    expect(before.organizations.get(id)).toEqual(["1"]);
+    expect(before.plugins.has("legacy:" + id)).toBe(true);
+    expect(after.users.get(id)).toMatchObject({ id: owner, username: "changed" });
+    expect(after.roles.get(id)).toEqual(["second"]);
+    expect(after.organizations.get(id)).toEqual(["2"]);
+    expect(after.plugins.size).toBe(0);
+  }), 30_000);
 });

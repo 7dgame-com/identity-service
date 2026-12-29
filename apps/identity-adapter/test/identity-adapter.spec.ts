@@ -753,6 +753,22 @@ class FakeIamRepository {
     return this.identityUsers.get(legacyUserId) ?? null;
   }
 
+  async readShadowSnapshot(ids: number[]) {
+    const roles = new Map<number, string[]>();
+    const organizations = new Map<number, string[]>();
+    const plugins = new Set<string>();
+    for (const id of ids) {
+      roles.set(id, (await this.listRoleAssignmentsShadow(id)).map(row => row.roleName));
+      organizations.set(id, (await this.listOrganizationMembershipsShadow(id)).map(row => String(row.organizationId)));
+      const identityId = this.identityUsers.get(id)?.id ?? "legacy:" + id;
+      const maps = await this.listSubjectMaps(identityId);
+      if (maps.some(row => row.subjectType === "plugin_user" && row.subjectId === "legacy:" + id && row.status === "active")) {
+        plugins.add("legacy:" + id);
+      }
+    }
+    return { users: this.identityUsers, roles, organizations, plugins };
+  }
+
   async listManagedUsers(input: {
     page: number;
     pageSize: number;

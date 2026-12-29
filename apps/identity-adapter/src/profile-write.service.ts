@@ -165,9 +165,10 @@ export class ProfileWriteService {
     }
 
     const users = await this.loadReconciliationUsers(input);
+    const { users: identities } = await this.iamRepository.readShadowSnapshot(users.map(user => user.id), ["profile"]);
     const items: ProfileReconciliationItem[] = [];
     for (const user of users) {
-      const identity = await this.iamRepository.getIdentityUserByLegacyId(user.id);
+      const identity = identities.get(user.id);
       const identityUserId = identity?.id ?? `legacy:${user.id}`;
       if (!identity) {
         items.push(
@@ -254,9 +255,10 @@ export class ProfileWriteService {
     }
 
     const users = await this.loadReconciliationUsers(input);
+    const { users: identities } = await this.iamRepository.readShadowSnapshot(users.map(user => user.id), ["profile"]);
     const plans: ProfileBackfillPlan[] = [];
     for (const user of users) {
-      const identity = await this.iamRepository.getIdentityUserByLegacyId(user.id);
+      const identity = identities.get(user.id);
       const profile = identity ? identityProfileMetadata(identity.metadata) : null;
       const identityUserId = identity?.id ?? `legacy:${user.id}`;
       const metadata = profileShadowMetadataFromLegacyUser(user, "profile-write-reconciliation-backfill");
