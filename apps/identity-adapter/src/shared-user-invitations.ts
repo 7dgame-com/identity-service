@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { PoolConnection } from "mysql2/promise";
+import { invitationQuota, invitationTtl } from "./invitation-input.js";
 import { RedisClient } from "./invitation-redis.reader.js";
 import { sharedAction } from "./shared-user-actions.js";
 import { authorizeSharedPermission, lockUser } from "./shared-user-permissions.js";
@@ -25,12 +26,12 @@ export async function sharedInvitation(
         ? { status: 200, body: { code: 0, message: "邀请已撤销" } }
         : { status: 404, body: { code: 4004, message: "邀请码不存在或已过期" } };
     }
-    const quota = Math.trunc(Number(typeof body.quota === "string" || typeof body.quota === "number" ? body.quota : 0));
-    if (!Number.isSafeInteger(quota) || quota < 1) {
+    const quota = invitationQuota(body.quota);
+    if (!quota) {
       return { status: 400, body: { code: 4001, message: "可注册人数必须为正整数" } };
     }
-    const ttl = Number.isSafeInteger(Number(body.expiresIn)) && Number(body.expiresIn) > 0 ? Number(body.expiresIn) : 604800;
     const createdAt = Math.floor(Date.now() / 1000);
+    const ttl = invitationTtl(body.expiresIn, createdAt);
     const data = { quota, remaining: quota, expiresAt: createdAt + ttl, creatorId: actorId,
       creatorName: actor.nickname ?? actor.username ?? "", note: typeof body.note === "string" ? body.note : "", createdAt };
     for (let i = 0; i < 4; i++) {

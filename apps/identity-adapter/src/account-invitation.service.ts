@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { HttpException, Inject, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { z } from "zod";
 import { loadConfig } from "./config.js";
+import { invitationNumber, invitationQuota, invitationTtl } from "./invitation-input.js";
 import { IdentityInvitation, InvitationIdentityRepository } from "./invitation-identity.repository.js";
 import { InvitationLegacyRedisRepository } from "./invitation-legacy-redis.repository.js";
 import { InvitationRecordRepository } from "./invitation-record.repository.js";
@@ -9,11 +10,8 @@ import { InvitationRedisReader, LegacyRedisInvitation } from "./invitation-redis
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 
 const createInvitationSchema = z.object({
-  quota: z.union([z.number(), z.string()]).transform((value) => Number(value)),
-  expiresIn: z
-    .union([z.number(), z.string()])
-    .optional()
-    .transform((value) => (value === undefined || value === "" ? undefined : Number(value))),
+  quota: z.union([z.number(), z.string()]).transform(invitationNumber),
+  expiresIn: z.union([z.number(), z.string()]).optional(),
   note: z.string().max(1024).optional().default("")
 });
 
@@ -175,11 +173,11 @@ export class AccountInvitationService {
 
   private async create(claims: VerifiedAccessToken, payload: unknown) {
     const parsed = parseBody(createInvitationSchema, payload);
-    if (!Number.isInteger(parsed.quota) || parsed.quota < 1) {
+    if (!Number.isInteger(parsed.quota) || !invitationQuota(parsed.quota)) {
       throw legacyError(400, 4001, "可注册人数必须为正整数");
     }
-    const ttl = parsed.expiresIn && Number.isInteger(parsed.expiresIn) && parsed.expiresIn > 0 ? parsed.expiresIn : 7 * 24 * 60 * 60;
     const now = Math.floor(Date.now() / 1000);
+    const ttl = invitationTtl(parsed.expiresIn, now);
     const invitation = {
       code: randomInviteCode(),
       quota: parsed.quota,

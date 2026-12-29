@@ -10250,6 +10250,36 @@ describe("identity-adapter native invitation management API", () => {
     });
   });
 
+  it("rejects unrepresentable remaining quotas without leaving a dual write", async () => {
+    const login = await loginAs(app!, "guanfei");
+    const before = identityRepository.rows.size;
+    for (const quota of [2147483648, "4294967296", "0x10", 1.5]) {
+      const response = await request(app!.getHttpServer())
+        .post("/v1/plugin-user/create-invitation")
+        .set("Authorization", `Bearer ${login.accessToken}`)
+        .send({ quota })
+        .expect(400);
+      expect(response.body.code).toBe(4001);
+    }
+    expect(identityRepository.rows.size).toBe(before);
+    expect(legacyRedisRepository.created).toEqual([]);
+  });
+
+  it("normalizes invitation lifetimes before writing the identity DB and Redis", async () => {
+    const login = await loginAs(app!, "guanfei");
+    for (const [expiresIn, expected] of [["60.9", 60], ["3e2", 300], ["0x10", 604800], ["1e30", 604800]] as const) {
+      const response = await request(app!.getHttpServer())
+        .post("/v1/plugin-user/create-invitation")
+        .set("Authorization", `Bearer ${login.accessToken}`)
+        .send({ quota: 2, expiresIn })
+        .expect(200);
+      const { code, expiresAt, createdAt } = response.body.data;
+      expect(expiresAt - createdAt).toBe(expected);
+      expect(identityRepository.rows.get(code)?.expiresAt).toBe(expiresAt);
+      expect(legacyRedisRepository.created.at(-1)).toMatchObject({ code, expiresAt, createdAt });
+    }
+  });
+
   it("deletes invitations with identity DB mark-delete and legacy Redis delete", async () => {
     const login = await loginAs(app!, "guanfei");
     identityRepository.rows.set("abc123", identityInvite("abc123"));
