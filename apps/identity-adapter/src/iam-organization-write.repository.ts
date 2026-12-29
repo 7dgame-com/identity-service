@@ -4,6 +4,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import type { LegacyOrganization } from "./legacy-identity.reader.js";
 
 export type OrganizationWriteOperationStatus = "pending" | "legacy_completed" | "completed" | "failed";
@@ -311,9 +312,7 @@ export class IamOrganizationWriteRepository implements OnModuleDestroy {
     materializationClaim?: { claimToken: string; leaseValidAfter: Date };
   }): Promise<void> {
     const pool = this.requirePool();
-    const connection = await pool.getConnection();
-    try {
-      await connection.beginTransaction();
+    await withMysqlTransaction(await pool.getConnection(), async connection => {
       if (input.materializationClaim) {
         const [claimRows] = await connection.execute<RowDataPacket[]>(
           `SELECT id
@@ -381,13 +380,7 @@ export class IamOrganizationWriteRepository implements OnModuleDestroy {
                                  candidate_status = 'candidate'`,
         [`legacy:${input.legacyUserId}`, input.legacyUserId, input.operationKey, input.organizations.length]
       );
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
   async candidateForLegacyUser(legacyUserId: number): Promise<OrganizationCandidateSnapshot | null> {

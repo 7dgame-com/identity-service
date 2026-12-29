@@ -3,6 +3,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { type IdentityConfig, loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { hashLegacyPassword } from "./legacy-password.js";
 import { LegacyUserReadModel } from "./legacy-identity.reader.js";
 import { hasExistingAccountData } from "./shared-user-permissions.js";
@@ -56,18 +57,11 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
   }
 
   async register(input: NativeRegisterInput): Promise<LegacyUserReadModel> {
-    const connection = await this.requireConnection();
+    const borrowed = await this.requireConnection();
     try {
-      await connection.beginTransaction();
-      const user = await this.insertUser(connection, input);
-      await connection.commit();
-
-      return user;
+      return await withMysqlTransaction(borrowed, connection => this.insertUser(connection, input));
     } catch (error) {
-      await rollbackQuietly(connection);
       throw normalizeWriteError(error);
-    } finally {
-      connection.release();
     }
   }
 
@@ -80,69 +74,62 @@ export class AccountRegistrationRepository implements OnModuleDestroy {
 
   async registerMiniDev(input: NativeMiniDevRegisterInput): Promise<LegacyUserReadModel> {
     if (!miniDevRegistrationEnabled(this.config)) throw new NativeRegistrationError(404, "Not found");
-    const connection = await this.requireConnection();
+    const borrowed = await this.requireConnection();
     const conflict = () => new NativeRegistrationError(409, { code: "REGISTRATION_CONFLICT", message: "无法注册或绑定此账号" });
     try {
-      await connection.beginTransaction();
-      const [bound] = await connection.execute<RowDataPacket[]>(
-        "SELECT 1 FROM wechat_mini_dev_binding WHERE subject_hash = ? OR union_hash = ? LIMIT 1",
-        [input.subjectHash, input.unionHash]
-      );
-      if (bound.length) throw conflict();
-      if (input.unionExactHash !== undefined) {
-        if (!input.unionHash || !await unclaimedOfficialScan(connection, input.unionHash, input.unionExactHash)) throw conflict();
-      } else if (input.unionHash !== null) {
-        const [official] = await connection.execute<RowDataPacket[]>(
-          "SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256) = ? LIMIT 1 FOR UPDATE",
-          [input.unionHash]
+      return await withMysqlTransaction(borrowed, async connection => {
+        const [bound] = await connection.execute<RowDataPacket[]>(
+          "SELECT 1 FROM wechat_mini_dev_binding WHERE subject_hash = ? OR union_hash = ? LIMIT 1",
+          [input.subjectHash, input.unionHash]
         );
-        if (official.length) throw conflict();
-      }
+        if (bound.length) throw conflict();
+        if (input.unionExactHash !== undefined) {
+          if (!input.unionHash || !await unclaimedOfficialScan(connection, input.unionHash, input.unionExactHash)) throw conflict();
+        } else if (input.unionHash !== null) {
+          const [official] = await connection.execute<RowDataPacket[]>(
+            "SELECT 1 FROM wechat WHERE SHA2(LOWER(TRIM(unionid)),256) = ? LIMIT 1 FOR UPDATE",
+            [input.unionHash]
+          );
+          if (official.length) throw conflict();
+        }
 
-      const user = await this.insertUser(connection, input);
-      // The two unique constraints also protect concurrent attempts after the checks above.
-      await connection.execute(
-        "INSERT INTO wechat_mini_dev_binding (user_id, subject_hash, union_hash) VALUES (?, ?, ?)",
-        [user.id, input.subjectHash, input.unionHash]
-      );
-      await connection.commit();
-      return user;
+        const user = await this.insertUser(connection, input);
+        // The two unique constraints also protect concurrent attempts after the checks above.
+        await connection.execute(
+          "INSERT INTO wechat_mini_dev_binding (user_id, subject_hash, union_hash) VALUES (?, ?, ?)",
+          [user.id, input.subjectHash, input.unionHash]
+        );
+        return user;
+      });
     } catch (error) {
-      await rollbackQuietly(connection);
       if (error instanceof NativeRegistrationError || isDuplicateKeyError(error)) throw conflict();
       throw new NativeRegistrationError(503, { code: "REGISTRATION_UNAVAILABLE", message: "注册服务暂时不可用" });
-    } finally {
-      connection.release();
     }
   }
 
   async registerWechat(input: NativeWechatRegisterInput): Promise<LegacyUserReadModel> {
-    const connection = await this.requireConnection();
+    const borrowed = await this.requireConnection();
     try {
-      await connection.beginTransaction();
-      const wechat = await this.findWechatForUpdate(connection, input.wechatToken);
-      if (!wechat) {
-        throw new NativeRegistrationError(400, "no wechat");
-      }
-      if (wechat.userId !== null) {
-        throw new NativeRegistrationError(400, `already registered,${wechat.userId}`);
-      }
+      return await withMysqlTransaction(borrowed, async connection => {
+        const wechat = await this.findWechatForUpdate(connection, input.wechatToken);
+        if (!wechat) {
+          throw new NativeRegistrationError(400, "no wechat");
+        }
+        if (wechat.userId !== null) {
+          throw new NativeRegistrationError(400, `already registered,${wechat.userId}`);
+        }
 
-      const user = await this.insertUser(connection, input);
-      await connection.execute(
-        `UPDATE wechat
-            SET user_id = ?, updated_at = NOW()
-          WHERE id = ?`,
-        [user.id, wechat.id]
-      );
-      await connection.commit();
-
-      return user;
+        const user = await this.insertUser(connection, input);
+        await connection.execute(
+          `UPDATE wechat
+              SET user_id = ?, updated_at = NOW()
+            WHERE id = ?`,
+          [user.id, wechat.id]
+        );
+        return user;
+      });
     } catch (error) {
-      await rollbackQuietly(connection);
       throw normalizeWriteError(error);
-    } finally {
-      connection.release();
     }
   }
 
@@ -312,13 +299,6 @@ function unixNow(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-async function rollbackQuietly(connection: PoolConnection): Promise<void> {
-  try {
-    await connection.rollback();
-  } catch {
-    // Nothing useful to recover here; the original error is more important.
-  }
-}
 
 function normalizeWriteError(error: unknown): Error {
   if (error instanceof NativeRegistrationError) {

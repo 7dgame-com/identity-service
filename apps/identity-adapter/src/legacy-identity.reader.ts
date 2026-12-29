@@ -4,6 +4,7 @@ import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedE
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { assertReadonlySql } from "./readonly-write.guard.js";
 
 export interface LegacyRole {
@@ -161,10 +162,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
   /** One readonly snapshot: profiles, roles and ALL memberships of current organization members. */
   async listOrganizationAuditMembers(organizationId: number): Promise<LegacyAuditMember[]> {
     if (!this.pool) throw new Error("Legacy database is not configured for organization audit.");
-    const connection = await this.pool.getConnection();
-    try {
-      await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    return withMysqlTransaction(await this.pool.getConnection(), async connection => {
       const scope = `EXISTS (SELECT 1 FROM user_organization scope
         WHERE scope.user_id = u.id AND scope.organization_id = ?)`;
       const [users] = await connection.query<RowDataPacket[]>(
@@ -188,14 +186,8 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       }]));
       for (const row of roles) byId.get(Number(row.userId))?.roles.push(String(row.role));
       for (const row of memberships) byId.get(Number(row.userId))?.organizations.push(normalizeOrganization(row));
-      await connection.commit();
       return [...byId.values()];
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    }, { mode: "snapshot" });
   }
 
   async health(): Promise<"configured" | "not_configured" | "unavailable"> {

@@ -4,6 +4,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { assertReadonlySql } from "./readonly-write.guard.js";
 import { createIamPermissionPolicySnapshot, type IamPermissionPolicySnapshot } from "./iam-permission-model.js";
 
@@ -622,10 +623,7 @@ export class IamRepository implements OnModuleDestroy {
   async upsertPermissionPolicyCandidate(policy: IamPermissionPolicySnapshot, source = "legacy-import"): Promise<IamPermissionPolicyVersionRow> {
     const pool = this.requirePool();
     await this.ensureSchema();
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
+    await withMysqlTransaction(await pool.getConnection(), async connection => {
       await connection.execute(
         `INSERT INTO identity_iam_policy_versions
           (checksum, source, status, role_count, permission_count, relation_count)
@@ -666,13 +664,7 @@ export class IamRepository implements OnModuleDestroy {
           [policy.checksum, relation.parent, parentType, relation.child, childType, source]
         );
       }
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
 
     return {
       checksum: policy.checksum,
@@ -694,10 +686,7 @@ export class IamRepository implements OnModuleDestroy {
   }): Promise<number> {
     const pool = this.requirePool();
     await this.ensureSchema();
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
+    await withMysqlTransaction(await pool.getConnection(), async connection => {
       await connection.execute(
         `UPDATE identity_iam_subject_assignments
             SET status = 'inactive'
@@ -725,13 +714,7 @@ export class IamRepository implements OnModuleDestroy {
           ]
         );
       }
-      await connection.commit();
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
 
     return input.assignments.length;
   }

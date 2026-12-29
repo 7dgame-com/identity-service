@@ -3,6 +3,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { LegacyRedisInvitation } from "./invitation-redis.reader.js";
 
 export interface IdentityInvitation {
@@ -112,30 +113,17 @@ export class InvitationIdentityRepository implements OnModuleDestroy {
   async create(input: CreateIdentityInvitationInput, reserve: () => Promise<boolean>): Promise<IdentityInvitation | null> {
     const pool = this.requirePool();
     await this.ensureSchema();
-    const connection = await pool.getConnection();
-    try {
-      await connection.beginTransaction();
+    return withMysqlTransaction(await pool.getConnection(), async connection => {
       try {
         await this.insert(connection, input);
       } catch (error) {
         if ((error as { code?: string }).code !== "ER_DUP_ENTRY") throw error;
-        await connection.rollback();
         return null;
       }
       const [created] = await this.readCodes(connection, [input.inviteCode]);
       if (!created) throw new Error("identity invitation was not created");
-      if (!await reserve()) {
-        await connection.rollback();
-        return null;
-      }
-      await connection.commit();
-      return created;
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+      return await reserve() ? created : null;
+    }, { commitWhen: created => created !== null });
   }
 
   private async insert(connection: PoolConnection, input: CreateIdentityInvitationInput): Promise<void> {

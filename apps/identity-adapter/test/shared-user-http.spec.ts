@@ -22,7 +22,7 @@ const key = "test-901";
 const envelope = { body, action, params: {} };
 const internal = { "x-identity-internal-token": secret, authorization: token, "idempotency-key": key };
 const conn = {
-  query: vi.fn(), beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn()
+  query: vi.fn(), beginTransaction: vi.fn(), commit: vi.fn(), rollback: vi.fn(), release: vi.fn(), destroy: vi.fn()
 };
 const pool = { getConnection: vi.fn(async () => conn), end: vi.fn() };
 const ledger = {
@@ -160,6 +160,19 @@ describe("shared user ingress", () => {
     expect(vi.mocked(RedisClient.prototype.command).mock.calls.at(-1)?.[0]).toBe(operation === "create" ? "EVAL" : "DEL");
     expect(commands.executeSharedCommand).not.toHaveBeenCalled();
     expect(conn.commit).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards an uncertain rollback on denial and leaves the reservation unresolved", async () => {
+    const api = await start();
+    vi.mocked(commands.executeSharedCommand).mockResolvedValueOnce({ status: 403, body: { code: 2003 } });
+    conn.rollback.mockRejectedValueOnce(new Error("lost rollback acknowledgement"));
+    await api.post(path).set(internal).send(envelope).expect(503);
+    expect(conn.query).toHaveBeenCalledWith("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    expect(commands.executeSharedCommand).toHaveBeenCalledOnce();
+    expect(ledger.finishShared).not.toHaveBeenCalled();
+    expect(conn.rollback).toHaveBeenCalledOnce();
+    expect(conn.destroy).toHaveBeenCalledOnce();
+    expect(conn.release).not.toHaveBeenCalled();
   });
 
   it("rolls back denied commands and leaves an uncertain commit pending", async () => {

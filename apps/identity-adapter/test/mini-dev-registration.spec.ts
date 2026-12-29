@@ -34,7 +34,7 @@ function fixture(overrides: Record<string, string | undefined> = {}) {
   };
   for (const [key, value] of Object.entries(settings)) vi.stubEnv(key, value);
   const conn = {
-    beginTransaction: vi.fn(), release: vi.fn(), commit: vi.fn(), rollback: vi.fn(),
+    beginTransaction: vi.fn(), release: vi.fn(), destroy: vi.fn(), commit: vi.fn(), rollback: vi.fn(),
     query: vi.fn(async () => [[]]),
     execute: vi.fn(async (sql: string, _params: unknown[]): Promise<unknown[]> => {
       if (sql.includes("SELECT")) return [[]];
@@ -136,6 +136,16 @@ describe("internal mini program development registration", () => {
       await expect(registration.registerMiniDev({ ...payload, ...change }, secret)).rejects.toMatchObject({ status: 400 });
     }
     expect(operations.begin).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict response and discards a connection if registration rollback fails", async () => {
+    const { registration, conn, issuer } = fixture();
+    conn.execute.mockResolvedValueOnce([[{ bound: true }]]);
+    conn.rollback.mockRejectedValueOnce(new Error("rollback unavailable"));
+    await expect(registration.registerMiniDev(payload, secret)).rejects.toMatchObject({ status: 409 });
+    expect(conn.destroy).toHaveBeenCalledOnce();
+    expect(conn.release).not.toHaveBeenCalled();
+    expect(issuer.issueRegisteredUser).not.toHaveBeenCalled();
   });
 
   it("keeps the original collision rule when the API did not attest to an unclaimed scan", async () => {

@@ -4,6 +4,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { deviceSnSource } from "./device-sn-source.js";
 
 export class InvalidRefreshTokenError extends Error {
@@ -111,9 +112,7 @@ export class IdentitySessionRepository implements OnModuleDestroy {
     const pool = this.requirePool();
     await this.ensureSchema();
 
-    const connection = await pool.getConnection();
-    try {
-      await connection.beginTransaction();
+    return withMysqlTransaction(await pool.getConnection(), async connection => {
       const current = await this.readValidSession(connection, refreshToken, true);
       // Provenance belongs to the stored session, never a caller-supplied replacement.
       const source = deviceSnSource(current.authMethod, current.deviceSnId);
@@ -125,12 +124,8 @@ export class IdentitySessionRepository implements OnModuleDestroy {
         `UPDATE identity_refresh_sessions SET revoked_at = ?, replaced_by_hash = ? WHERE id = ? AND revoked_at IS NULL`,
         [new Date(), replacement.refreshTokenHash, current.id]
       );
-      await connection.commit();
       return replacement;
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally { connection.release(); }
+    });
   }
 
   async revoke(refreshToken: string | null | undefined): Promise<boolean> {

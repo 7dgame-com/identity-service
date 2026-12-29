@@ -3,6 +3,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import type { OrganizationLoginEvent, OrganizationLoginEventQuery } from "./organization-login-events.js";
 
@@ -73,11 +74,7 @@ export class LoginAuditRepository implements OnModuleDestroy {
     const pool = this.requirePool();
     await this.ensureSchema();
     if (input.userIds.length === 0) return { events: [], total: 0 };
-    const connection = await pool.getConnection();
-    try {
-      // Keep count and page consistent even while new logins are being recorded.
-      await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+    return withMysqlTransaction(await pool.getConnection(), async connection => {
       // MySQL 8 JSON_TABLE keeps the membership filter to one bound parameter.
       const from = `FROM auth_login_events e
         JOIN JSON_TABLE(?, '$[*]' COLUMNS (user_id BIGINT PATH '$')) members
@@ -94,7 +91,6 @@ export class LoginAuditRepository implements OnModuleDestroy {
           ORDER BY e.occurred_at DESC, e.id DESC LIMIT ? OFFSET ?`,
         [...parameters, input.pageSize, (input.page - 1) * input.pageSize]
       );
-      await connection.commit();
       return {
         total: Number(counts[0].total),
         events: rows.map((row) => ({
@@ -102,12 +98,7 @@ export class LoginAuditRepository implements OnModuleDestroy {
           occurredAt: dateToIso(row.occurredAt)!, source: String(row.source)
         }))
       };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    }, { mode: "snapshot" });
   }
 
   async recordEvent(event: PersistedLoginAuditEvent): Promise<{ duplicate: boolean }> {
@@ -115,25 +106,11 @@ export class LoginAuditRepository implements OnModuleDestroy {
     await this.ensureSchema();
     // The event key is also the deduplication key for the increment. Do not
     // consume it if updating the matching counter fails.
-    const connection = await pool.getConnection();
-    let reusable = true;
-    try {
-      await connection.beginTransaction();
+    return withMysqlTransaction(await pool.getConnection(), async connection => {
       const inserted = await this.insertEvent(connection, event);
       if (inserted) await this.upsertStats(connection, event);
-      await connection.commit();
       return { duplicate: !inserted };
-    } catch (error) {
-      try {
-        await connection.rollback();
-      } catch {
-        reusable = false;
-        connection.destroy();
-      }
-      throw error;
-    } finally {
-      if (reusable) connection.release();
-    }
+    });
   }
 
   private async insertEvent(connection: PoolConnection, event: PersistedLoginAuditEvent): Promise<boolean> {

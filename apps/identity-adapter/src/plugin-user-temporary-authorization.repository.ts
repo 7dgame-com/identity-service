@@ -2,6 +2,7 @@ import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 
 export interface PluginUserTemporaryAuthorizationGrantInput {
   legacyUserId: number;
@@ -58,9 +59,7 @@ export class PluginUserTemporaryAuthorizationRepository implements OnModuleDestr
   }
 
   async grant(input: PluginUserTemporaryAuthorizationGrantInput): Promise<PluginUserTemporaryAuthorizationGrantState> {
-    const connection = await this.requireConnection();
-    try {
-      await connection.beginTransaction();
+    return withMysqlTransaction(await this.requireConnection(), async connection => {
       await this.assertDeletePrivilege(connection);
 
       const state: PluginUserTemporaryAuthorizationGrantState = {
@@ -80,20 +79,12 @@ export class PluginUserTemporaryAuthorizationRepository implements OnModuleDestr
         state.role = await this.grantRole(connection, input.legacyUserId, input.role);
       }
 
-      await connection.commit();
       return state;
-    } catch (error) {
-      await rollbackQuietly(connection);
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
   async revoke(state: PluginUserTemporaryAuthorizationGrantState): Promise<PluginUserTemporaryAuthorizationRevokeResult> {
-    const connection = await this.requireConnection();
-    try {
-      await connection.beginTransaction();
+    return withMysqlTransaction(await this.requireConnection(), async connection => {
       await this.assertDeletePrivilege(connection);
 
       let removedRouteAssignments = 0;
@@ -113,18 +104,12 @@ export class PluginUserTemporaryAuthorizationRepository implements OnModuleDestr
         }
       }
 
-      await connection.commit();
       return {
         removedRouteAssignments,
         removedRouteItems,
         removedRoleAssignments
       };
-    } catch (error) {
-      await rollbackQuietly(connection);
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
   private async grantRoute(
@@ -286,12 +271,4 @@ export class PluginUserTemporaryAuthorizationRepository implements OnModuleDestr
 
 function unixNow(): number {
   return Math.floor(Date.now() / 1000);
-}
-
-async function rollbackQuietly(connection: PoolConnection): Promise<void> {
-  try {
-    await connection.rollback();
-  } catch {
-    // Keep the original error.
-  }
 }

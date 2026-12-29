@@ -7,6 +7,7 @@ import mysql, { type Pool, type PoolConnection } from "mysql2/promise";
 import { AccountLifecycleOperationRepository } from "./account-lifecycle-operation.repository.js";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { withMysqlTransaction } from "./mysql-transaction.js";
 import { IdentitySessionRepository } from "./identity-session.repository.js";
 import { JwtIssuerService } from "./jwt-issuer.service.js";
 import { LegacySessionRevocationService } from "./legacy-session-revocation.service.js";
@@ -57,20 +58,10 @@ export class SharedUserService implements OnModuleDestroy {
       host: db.host, port: db.port, user: db.user, password: db.password,
       database: db.name, connectionLimit: 8, queueLimit: 32, connectTimeout: 3000
     });
-    const conn = await this.pool.getConnection();
-    try {
-      await conn.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-      await conn.beginTransaction();
-      const result = await run(conn);
-      if (result.status >= 200 && result.status < 300) await conn.commit();
-      else await conn.rollback();
-      return result;
-    } catch (e) {
-      try { await conn.rollback(); } catch { conn.destroy(); }
-      throw e;
-    } finally {
-      conn.release();
-    }
+    return withMysqlTransaction(await this.pool.getConnection(), run, {
+      mode: "read-committed",
+      commitWhen: result => result.status >= 200 && result.status < 300
+    });
   }
 
   async authorize(actorId: number, action: string, permission: string) {
