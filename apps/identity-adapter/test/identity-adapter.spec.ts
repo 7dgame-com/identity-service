@@ -6439,6 +6439,28 @@ describe("identity-adapter IAM role write API", () => {
     expect(iamRepository.subjectAssignments.get(24)).toBeUndefined();
   });
 
+  it("does not sync assignments when a successful HTTP request reports a role rejection", async () => {
+    const repository = new FakeIamRepository();
+    process.env.IDENTITY_IAM_ROLE_WRITE_POLICY_CHECKSUM = await seedRoleWritePolicy(repository);
+    process.env.IDENTITY_IAM_ROLE_WRITE_MODE = "dual-write";
+    process.env.IDENTITY_IAM_ROLE_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
+    process.env.IDENTITY_IAM_ROLE_WRITE_ROLLOUT_MODE = "canary";
+    process.env.IDENTITY_IAM_ROLE_WRITE_ROLLOUT_ALLOWLIST = "username:guanfei";
+    const operations = new FakePluginUserWriteOperationRepository();
+    app = await createLifecycleTestApp(operations, repository);
+    const replace = vi.spyOn(repository, "replaceSubjectAssignments");
+    const response = { code: 2006, message: "root 用户角色不可修改" };
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json(response)));
+    await request(app.getHttpServer()).post("/v1/plugin-user/change-role")
+      .set("Authorization", `Bearer ${roleWriteAccessToken()}`)
+      .set("X-Identity-IAM-Role-Write-Require-Dual-Write", "1")
+      .send({ id: 24, role: "manager" }).expect(200, response);
+    expect(replace).not.toHaveBeenCalled();
+    expect(await operations.findByOperationKey(operations.inputs[0]!.operationKey)).toMatchObject({
+      status: "failed", legacyStatus: "200", identityStatus: "skipped", compensationStatus: "none", errorCode: "LegacyRejected"
+    });
+  });
+
   it("records a recoverable legacy-first result and resyncs the current legacy assignments without replaying legacy", async () => {
     const iamRepository = new FakeIamRepository();
     const checksum = await seedRoleWritePolicy(iamRepository);
@@ -7136,6 +7158,28 @@ describe("identity-adapter plugin user write legacy-proxy API", () => {
     ]);
     expect(JSON.stringify(operation)).not.toContain("Secret123!");
     expect(JSON.stringify(operation)).not.toContain(accessToken);
+  });
+
+  it("preserves a rejected account response without acting on the submitted target or retrying the write", async () => {
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_ROLLOUT_MODE = "full";
+    const repository = new FakeIamRepository();
+    const operations = new FakePluginUserWriteOperationRepository();
+    app = await createLifecycleTestApp(operations, repository);
+    const response = { success: false, code: 4004, message: "用户不存在" };
+    const fetchMock = vi.fn(async () => Response.json(response));
+    vi.stubGlobal("fetch", fetchMock);
+    const server = app.getHttpServer();
+    const submit = () => request(server).post("/v1/plugin-user/update-user")
+      .set("Idempotency-Key", "rejected-account").send({ id: 24, status: 0 });
+    await submit().expect(200, response);
+    expect(repository.identityShadowWrites).toHaveLength(0);
+    expect(await operations.findByOperationKey(operations.inputs[0]!.operationKey)).toMatchObject({
+      status: "failed", legacyStatus: "200", identityStatus: "skipped", compensationStatus: "none", errorCode: "LegacyRejected"
+    });
+    await submit().expect(503);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("keeps batch user and plugin status aligned without changing the response or replay", async () => {

@@ -4,6 +4,7 @@ import { identityAccountStatus } from "./account-status.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
+import { legacyWriteRejected } from "./legacy-write-result.js";
 import { IamRepository } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, type LegacyProfile } from "./legacy-identity.reader.js";
@@ -515,16 +516,9 @@ export class ProfileWriteService {
       });
     }
 
-    const body = await parseUpstreamBody(upstream);
-    if (upstream.status >= 400) {
-      throw new HttpException(toHttpExceptionBody(body), upstream.status);
-    }
-
-    return {
-      status: upstream.status,
-      body,
-      mode
-    };
+    const reply = { status: upstream.status, body: await parseUpstreamBody(upstream), mode };
+    // In dual-write mode record the actual rejection before surfacing it.
+    return mode === "legacy-proxy" ? profileResponse(reply) : reply;
   }
 
   private async dualWrite(
@@ -577,6 +571,19 @@ export class ProfileWriteService {
         }
       });
       throw error;
+    }
+
+    if (legacyWriteRejected(legacyResponse)) {
+      await this.operations.update({
+        operationKey: plan.operationKey,
+        status: "failed",
+        legacyStatus: String(legacyResponse.status),
+        identityStatus: "skipped",
+        compensationStatus: "none",
+        errorCode: "LegacyRejected",
+        metadata: { phase: "legacy", route: "update-profile" }
+      });
+      return profileResponse(legacyResponse);
     }
 
     const responseReplay = profileWriteResponseReplayMetadata({
@@ -1073,6 +1080,11 @@ async function parseUpstreamBody(response: Response): Promise<unknown> {
   } catch {
     return { message: text };
   }
+}
+
+function profileResponse(reply: ProfileWriteProxyResponse): ProfileWriteProxyResponse {
+  if (reply.status >= 400) throw new HttpException(toHttpExceptionBody(reply.body), reply.status);
+  return reply;
 }
 
 function toHttpExceptionBody(body: unknown): string | Record<string, unknown> {

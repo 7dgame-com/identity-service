@@ -11,8 +11,9 @@ function fixture(status = 200) {
   const write = vi.fn(async (_input: { metadata: { profile: unknown } }) => 1);
   const fetchMock = vi.fn(async (_url: URL, _init: RequestInit) => Response.json({ success: status === 200 }, { status }));
   vi.stubGlobal("fetch", fetchMock);
+  const update = vi.fn();
   const service = new ProfileWriteService(
-    { isConfigured: () => true, begin, update: vi.fn() } as never,
+    { isConfigured: () => true, begin, update } as never,
     { isConfigured: () => true, upsertIdentityUserProfileShadow: write } as never,
     { verifyAccessToken: () => ({ uid: 7, username: "user" }) } as never,
     {} as never
@@ -20,13 +21,37 @@ function fixture(status = 200) {
   const submit = (body: unknown) => service.proxy({
     method: "PUT", body, headers: { authorization: "Bearer fixture", "idempotency-key": "existing-client" }
   }, "v1/user/update");
-  return { submit, begin, write, fetchMock };
+  return { submit, begin, write, update, fetchMock };
 }
 
 describe("dual-write profile payloads", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+  });
+
+  it.each([
+    { status: 200, body: { success: false, message: "rejected" } },
+    { status: 200, body: { code: "4001", success: true } },
+    { status: 200, body: { code: 0, data: { success: false } } },
+    { status: 302, body: { success: true } }
+  ])("forwards a rejected profile response without writing the shadow $body", async ({ status, body }) => {
+    const { submit, update, write, fetchMock } = fixture();
+    fetchMock.mockResolvedValueOnce(Response.json(body, { status }));
+    expect(await submit({ nickname: "no change" })).toEqual({ status, body, mode: "dual-write" });
+    expect(write).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", legacyStatus: String(status), identityStatus: "skipped", compensationStatus: "none", errorCode: "LegacyRejected"
+    }));
+  });
+
+  it("distinguishes a profile HTTP rejection from an unavailable upstream", async () => {
+    const { submit, write, update } = fixture(403);
+    await expect(submit({ nickname: "no change" })).rejects.toMatchObject({ status: 403, response: { success: false } });
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", legacyStatus: "403", errorCode: "LegacyRejected"
+    }));
+    expect(write).not.toHaveBeenCalled();
   });
 
   it.each([

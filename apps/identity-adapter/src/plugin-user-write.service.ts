@@ -8,6 +8,7 @@ import {
   ServiceUnavailableException
 } from "@nestjs/common";
 import { loadConfig } from "./config.js";
+import { legacyWriteRejected } from "./legacy-write-result.js";
 import { IamRepository } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { planPluginUserIdentityShadow } from "./plugin-user-write-identity-shadow.js";
@@ -455,7 +456,7 @@ export class PluginUserWriteService {
       status: legacyResponse.status,
       body: legacyResponse.body
     });
-    if (legacyResponse.status < 200 || legacyResponse.status >= 300) {
+    if (legacyWriteRejected(legacyResponse)) {
       await this.operations.update({
         operationKey: plan.operationKey,
         status: "failed",

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
+import { legacyWriteRejected } from "./legacy-write-result.js";
 import {
   type IamRoleWriteEvidence,
   normalizeRoleWriteSelector,
@@ -1066,7 +1067,7 @@ export class IamRoleWriteService {
     }
 
     const responseReplay = pluginUserWriteResponseReplayMetadata({ status: legacyResponse.status, body: legacyResponse.body });
-    if (legacyResponse.status < 200 || legacyResponse.status >= 300) {
+    if (legacyWriteRejected(legacyResponse)) {
       await this.operations.update({
         operationKey: plan.operationKey,
         status: "failed",
