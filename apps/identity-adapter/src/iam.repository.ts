@@ -1,3 +1,4 @@
+import { managedUserOrder, managedUserPage, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
@@ -49,14 +50,7 @@ export interface IdentityOrganizationShadowRow {
   metadata: unknown;
 }
 
-export interface IdentityManagedUserListInput {
-  page: number;
-  pageSize: number;
-  search?: string;
-  status?: number;
-  sort?: string;
-  order?: "asc" | "desc";
-}
+export type IdentityManagedUserListInput = ManagedUserListInput;
 
 export interface IdentityManagedUserListResult {
   users: IdentityUserRow[];
@@ -282,9 +276,6 @@ export class IamRepository implements OnModuleDestroy {
       };
     }
 
-    const page = Math.max(1, input.page);
-    const pageSize = Math.max(1, Math.min(input.pageSize, 100));
-    const offset = (page - 1) * pageSize;
     const where = ["legacy_user_id IS NOT NULL"];
     const params: unknown[] = [];
 
@@ -310,8 +301,10 @@ export class IamRepository implements OnModuleDestroy {
       params
     );
     const total = Number(totalRows[0]?.total ?? 0);
-    const sortOrder = input.order === "asc" ? "ASC" : "DESC";
-    const sortColumn = identityUserSortColumn(input.sort);
+    const pagination = managedUserPage(input, total);
+    const { page, pageSize, totalPages } = pagination;
+    if (page > totalPages) return { users: [], ...pagination };
+    const offset = (page - 1) * pageSize;
 
     const rows = await this.query<RowDataPacket[]>(
       `SELECT id,
@@ -326,17 +319,14 @@ export class IamRepository implements OnModuleDestroy {
               updated_at AS updatedAt
          FROM identity_users
         ${whereSql}
-        ORDER BY ${sortColumn} ${sortOrder}
+        ORDER BY ${managedUserOrder(input, "identity")}
         LIMIT ${pageSize} OFFSET ${offset}`,
       params
     );
 
     return {
       users: rows.map(normalizeIdentityUser),
-      page,
-      pageSize,
-      total,
-      totalPages: Math.ceil(total / pageSize)
+      ...pagination
     };
   }
 
@@ -1349,23 +1339,6 @@ function identityStatusForLegacyStatus(status: number | undefined): string | nul
   }
 
   return status === 10 ? "active" : "inactive";
-}
-
-function identityUserSortColumn(sort: string | undefined): string {
-  switch (sort) {
-    case "username":
-      return "username";
-    case "nickname":
-      return "username";
-    case "email":
-      return "email";
-    case "created_at":
-      return "created_at";
-    case "id":
-    case "roles":
-    default:
-      return "legacy_user_id";
-  }
 }
 
 function normalizeReconciliationRun(row: RowDataPacket): IamReconciliationRunRow {

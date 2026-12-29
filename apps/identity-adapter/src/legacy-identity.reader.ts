@@ -1,3 +1,4 @@
+import { managedUserOrder, managedUserPage, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
@@ -98,14 +99,7 @@ export interface LegacyOrganizationCandidateSourceUser {
   readonly organizations: readonly Readonly<LegacyOrganization>[];
 }
 
-export interface LegacyManagedUserListInput {
-  page: number;
-  pageSize: number;
-  search?: string;
-  status?: number;
-  sort?: string;
-  order?: "asc" | "desc";
-}
+export type LegacyManagedUserListInput = ManagedUserListInput;
 
 export interface LegacyManagedUserListResult {
   users: LegacyUserReadModel[];
@@ -454,9 +448,6 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       };
     }
 
-    const page = Math.max(1, input.page);
-    const pageSize = Math.max(1, Math.min(input.pageSize, 100));
-    const offset = (page - 1) * pageSize;
     const where: string[] = [];
     const params: unknown[] = [];
 
@@ -478,44 +469,26 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       params
     );
     const total = Number(totalRows[0]?.total ?? 0);
-    const sortOrder = input.order === "asc" ? "ASC" : "DESC";
-    const requestedSort = input.sort ?? "";
-    const sortField = ["id", "username", "nickname", "email", "created_at", "roles"].includes(requestedSort)
-      ? requestedSort
-      : "id";
-
-    let rows: RowDataPacket[];
-    if (sortField === "roles") {
-      rows = await this.query<RowDataPacket[]>(
-        `SELECT u.id
-           FROM user u
-      LEFT JOIN auth_assignment aa ON aa.user_id = u.id
-          ${whereSql}
-       GROUP BY u.id
-       ORDER BY MAX(CASE aa.item_name
-         WHEN 'root' THEN 4 WHEN 'admin' THEN 3 WHEN 'manager' THEN 2 WHEN 'user' THEN 1 ELSE 0 END) ${sortOrder},
-                u.id ${sortOrder}
-          LIMIT ${pageSize} OFFSET ${offset}`,
-        params
-      );
-    } else {
-      rows = await this.query<RowDataPacket[]>(
-        `SELECT u.id
-           FROM user u
-          ${whereSql}
-       ORDER BY u.${sortField} ${sortOrder}
-          LIMIT ${pageSize} OFFSET ${offset}`,
-        params
-      );
-    }
+    const pagination = managedUserPage(input, total);
+    const { page, pageSize, totalPages } = pagination;
+    if (page > totalPages) return { users: [], ...pagination };
+    const offset = (page - 1) * pageSize;
+    const roleSort = input.sort === "roles";
+    const rows = await this.query<RowDataPacket[]>(
+      `SELECT u.id
+         FROM user u
+         ${roleSort ? "LEFT JOIN auth_assignment aa ON aa.user_id = u.id" : ""}
+         ${whereSql}
+         ${roleSort ? "GROUP BY u.id" : ""}
+        ORDER BY ${managedUserOrder(input, "legacy")}
+        LIMIT ${pageSize} OFFSET ${offset}`,
+      params
+    );
 
     const users = await Promise.all(rows.map((row) => this.getUserById(Number(row.id))));
     return {
       users: users.filter((user): user is LegacyUserReadModel => user !== null),
-      page,
-      pageSize,
-      total,
-      totalPages: Math.ceil(total / pageSize)
+      ...pagination
     };
   }
 
