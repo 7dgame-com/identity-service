@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { STATUS_CODES } from "node:http";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { hashLegacyPassword } from "./legacy-password.js";
+import { decodeProfileInfo } from "./profile-info.js";
 import { validatePasswordPolicy, type PasswordPolicyContext } from "./password-policy.js";
 import {
   authorizeSharedPermission, hasExistingAccountData, lockUser, type SharedUserRow
@@ -84,12 +85,8 @@ async function updateProfile({ conn, actor, roles, body }: Context): Promise<Res
   if (nickname !== null && (typeof nickname !== "string" || [...nickname].length > 255)) return badProfile();
   const changes: Fields = {};
   if (body.info !== undefined) {
-    let info = body.info;
-    if (typeof info === "string") {
-      try { info = JSON.parse(info.replaceAll("'", '"')); } catch { return badProfile(); }
-      if (info === null) return badProfile();
-    }
-    if (typeof info !== "object") return badProfile();
+    const info = decodeProfileInfo(body.info);
+    if (info === undefined) return badProfile();
     changes.info = info === null ? null : JSON.stringify(info);
   }
   if (body.avatar_id !== undefined) {

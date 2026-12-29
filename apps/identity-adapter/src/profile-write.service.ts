@@ -1,4 +1,5 @@
 import { parseProfileReconciliationInput, type ProfileReconciliationInput } from "./profile-reconciliation-input.js";
+import { prepareProfileWritePayload } from "./profile-write-payload.js";
 import { identityAccountStatus } from "./account-status.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
@@ -11,9 +12,7 @@ import {
   profileWriteCompensationMetadata,
   profileWriteOperationKey,
   profileWriteReplayResponseFromOperation,
-  profileWriteRequestFingerprint,
-  profileWriteResponseReplayMetadata,
-  redactProfileWriteMetadata
+  profileWriteResponseReplayMetadata
 } from "./profile-write-operation.repository.js";
 
 export interface ProfileWriteProxyResponse {
@@ -664,8 +663,7 @@ function planProfileWriteOperation(request: ProfileWriteRequest, claims: Verifie
   const legacyUserId = claims?.uid ?? null;
   const identityUserId = legacyUserId ? `legacy:${legacyUserId}` : null;
   const subjectId = identityUserId;
-  const profileMetadata = profileMetadataFromBody(request.body);
-  const requestFingerprint = profileWriteRequestFingerprint(profileMetadata);
+  const { requestFingerprint, profileMetadata, redactedBody } = prepareProfileWritePayload(request.body);
   const clientIdempotencyKey = clientProfileWriteIdempotencyKey(request.headers);
   const operationKey = profileWriteOperationKey({
     route: "update-profile",
@@ -687,7 +685,7 @@ function planProfileWriteOperation(request: ProfileWriteRequest, claims: Verifie
       method: request.method.toUpperCase(),
       subjectId,
       idempotencySource: clientIdempotencyKey ? "client-header" : "per-request",
-      redactedBody: redactProfileWriteMetadata(request.body ?? {})
+      redactedBody
     }
   };
 }
@@ -700,19 +698,6 @@ function clientProfileWriteIdempotencyKey(headers: ProfileWriteRequest["headers"
 
 function shortHash(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 24);
-}
-
-function profileMetadataFromBody(body: unknown): Record<string, unknown> {
-  const record = body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
-  const output: Record<string, unknown> = {};
-
-  for (const field of ["nickname", "info", "avatar_id", "avatarId", "gender", "birthday", "company", "industry", "position", "location"]) {
-    if (field in record) {
-      output[field] = redactProfileWriteMetadata({ [field]: record[field] })[field];
-    }
-  }
-
-  return output;
 }
 
 function normalizeSinceMinutes(value: number | undefined): number {
