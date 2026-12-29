@@ -1,3 +1,4 @@
+import { schemaInitializer } from "./schema-initializer.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
@@ -38,7 +39,7 @@ export interface ConsumedOidcAuthorizationCode extends OidcAuthorizationCodeInpu
 export class OidcAuthorizationCodeRepository implements OnModuleDestroy {
   private readonly config = loadConfig();
   private readonly pool: Pool | null;
-  private schemaReady: Promise<void> | null = null;
+  private readonly initializeSchema = schemaInitializer(() => this.createSchema());
 
   constructor() {
     this.pool = this.createPool();
@@ -132,11 +133,7 @@ export class OidcAuthorizationCodeRepository implements OnModuleDestroy {
   }
 
   private async ensureSchema(): Promise<void> {
-    if (!this.schemaReady) {
-      this.schemaReady = this.createSchema();
-    }
-
-    return this.schemaReady;
+    return this.initializeSchema();
   }
 
   private async createSchema(): Promise<void> {

@@ -1,3 +1,4 @@
+import { schemaInitializer } from "./schema-initializer.js";
 import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
@@ -190,7 +191,7 @@ export interface IamSubjectAssignmentRow {
 export class IamRepository implements OnModuleDestroy {
   private readonly config = loadConfig();
   private readonly pool: Pool | null;
-  private schemaReady: Promise<void> | null = null;
+  private readonly initializeSchema = schemaInitializer(() => this.createSchema());
 
   constructor() {
     this.pool = this.createPool();
@@ -1019,11 +1020,7 @@ export class IamRepository implements OnModuleDestroy {
   }
 
   async ensureSchema(): Promise<void> {
-    if (!this.schemaReady) {
-      this.schemaReady = this.createSchema();
-    }
-
-    return this.schemaReady;
+    return this.initializeSchema();
   }
 
   private async createSchema(): Promise<void> {

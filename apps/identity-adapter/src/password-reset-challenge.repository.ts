@@ -1,3 +1,4 @@
+import { schemaInitializer } from "./schema-initializer.js";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, type PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
@@ -34,7 +35,7 @@ export class PasswordResetChallengeError extends Error {
 export class PasswordResetChallengeRepository implements OnModuleDestroy {
   private readonly config = loadConfig();
   private readonly pool: Pool | null;
-  private schemaReady: Promise<void> | null = null;
+  private readonly initializeSchema = schemaInitializer(() => this.createSchema());
 
   constructor() {
     this.pool = this.createPool();
@@ -187,11 +188,7 @@ export class PasswordResetChallengeRepository implements OnModuleDestroy {
   private async ensureSchema(): Promise<void> {
     // Shared deployments are provisioned separately and have DML-only grants.
     if (this.config.sharedWritePhase !== "off") return;
-    if (!this.schemaReady) {
-      this.schemaReady = this.createSchema();
-    }
-
-    return this.schemaReady;
+    return this.initializeSchema();
   }
 
   private async createSchema(): Promise<void> {

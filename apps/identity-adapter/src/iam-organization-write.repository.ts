@@ -1,3 +1,4 @@
+import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
 import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
@@ -51,7 +52,7 @@ export interface OrganizationCandidateSnapshot {
 export class IamOrganizationWriteRepository implements OnModuleDestroy {
   private readonly config = loadConfig();
   private readonly pool: Pool | null;
-  private schemaReady: Promise<void> | null = null;
+  private readonly initializeSchema = schemaInitializer(() => this.createSchema());
 
   constructor() {
     const { identityDb } = this.config;
@@ -603,8 +604,7 @@ export class IamOrganizationWriteRepository implements OnModuleDestroy {
   }
 
   private async ensureSchema(): Promise<void> {
-    this.schemaReady ??= this.createSchema();
-    await this.schemaReady;
+    return this.initializeSchema();
   }
 
   private async createSchema(): Promise<void> {
