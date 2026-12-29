@@ -1,3 +1,4 @@
+import { legacyRoleUserMatch } from "./managed-user-list.js";
 import type { RowDataPacket } from "mysql2/promise";
 
 type ReadRows = (sql: string, params: unknown[]) => Promise<RowDataPacket[]>;
@@ -29,15 +30,15 @@ export async function legacyUserBatch(
   const profiles = new Map<string, ProfileRows>();
   for (const user of rows) profiles.set(String(user.id), { user, roles: [], organizations: [] });
   const roles = await read(
-    `SELECT aa.user_id AS userId, aa.item_name AS role, ai.type AS type
-       FROM auth_assignment aa JOIN auth_item ai ON ai.name = aa.item_name
-      WHERE aa.user_id IN (?) AND ai.type = 1
-      ORDER BY aa.user_id, aa.item_name`,
-    [[...profiles.keys()]]
+    `SELECT u.id AS userId, aa.item_name AS role, ai.type AS type
+       FROM auth_assignment aa JOIN auth_item ai ON ai.name = aa.item_name AND ai.type = 1
+       JOIN user u ON ${legacyRoleUserMatch}
+      WHERE u.id IN (?)
+      ORDER BY u.id, aa.item_name`,
+    [rows.map(row => row.id)]
   );
-  // Match the legacy column's space padding without converting '01' to '1'.
   for (const { userId, role, type } of roles) {
-    profiles.get(String(userId).replace(/ +$/, ""))?.roles.push({ role, type });
+    profiles.get(String(userId))?.roles.push({ role, type });
   }
 
   if (options.includeOrganizations) {

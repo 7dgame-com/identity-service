@@ -20,9 +20,10 @@ function fixture(ids: number[], options: { organizations?: boolean; phase?: stri
         }))];
       }
       if (sql.includes("auth_assignment")) {
-        expect(keys.every(id => typeof id === "string")).toBe(true);
+        expect(keys.every(id => typeof id === "number")).toBe(true);
+        expect(sql).toContain("aa.user_id = CAST(u.id AS CHAR CHARACTER SET ascii)");
         expect(sql).toMatch(/ai\.type\s*=\s*1/);
-        return [[{ userId: "1 ", role: " manager ", type: 1 }, { userId: "1", role: "user", type: 1 },
+        return [[{ userId: 1, role: " manager ", type: 1 }, { userId: "1", role: "user", type: 1 },
           { userId: "1", role: "permission", type: 2 }]];
       }
       if (options.fail) throw new Error("fixture membership failure");
