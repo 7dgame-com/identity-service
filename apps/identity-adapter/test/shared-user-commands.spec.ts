@@ -189,3 +189,48 @@ describe("shared command authorization and locking order", () => {
     expect(query).toHaveBeenCalledTimes(4);
   });
 });
+
+describe("campus password changes in the shared transaction", () => {
+  function campus(actorRole: string, user_ids: unknown, extra = {}) {
+    const query = vi.fn()
+      .mockResolvedValueOnce([[{ id: 9, status: 10 }]])
+      .mockResolvedValueOnce([[{ name: actorRole }]])
+      .mockResolvedValueOnce([[{ id: 6 }]]);
+    const run = () => executeSharedCommand({ query } as unknown as PoolConnection, {
+      actorId: 9, action: "v1/plugin-campus/password", params: {}, device: false,
+      body: { organization_id: 6, user_ids, ...extra }
+    });
+    return { query, run };
+  }
+
+  it("checks the actor's membership before validating IDs", async () => {
+    const { query, run } = campus("manager", ["01"]);
+    query.mockResolvedValueOnce([[]]);
+    expect(await run()).toEqual({ status: 403, body: { code: 2003, message: "不能管理非本组织账号" } });
+    expect(query.mock.calls[3]).toEqual([expect.stringContaining("organization_id=? LOCK IN SHARE MODE"), [9, 6]]);
+    expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it("rejects a newly protected target in request order after locking current roles, before any writes", async () => {
+    const { query, run } = campus("manager", "5,2,5,8", { roles: ["root"] });
+    query.mockResolvedValueOnce([[{ user_id: 9 }]])
+      .mockResolvedValueOnce([[{ id: 2 }, { id: 5 }]])
+      .mockResolvedValueOnce([[{ name: "user" }]])
+      .mockResolvedValueOnce([[{ name: "user" }, { name: "admin" }]]);
+    expect(await run()).toEqual({
+      status: 403, body: { code: 2003, message: "存在不可管理的目标账号", data: { user_id: 5 } }
+    });
+    expect(query.mock.calls.slice(4)).toEqual([
+      [expect.stringMatching(/AND u.id IN \(\?\) ORDER BY u.username,u.id FOR UPDATE$/), [6, 9, [5, 2, 8]]],
+      [expect.stringContaining("a.user_id=? LOCK IN SHARE MODE"), ["2"]],
+      [expect.stringContaining("a.user_id=? LOCK IN SHARE MODE"), ["5"]]
+    ]);
+  });
+
+  it("excludes a single admin in explicit batch mode before validating the password", async () => {
+    const { query, run } = campus("root", '[7,"7"]', { operation_scope: " BULK " });
+    query.mockResolvedValueOnce([[{ id: 7, username: "operator" }]]).mockResolvedValueOnce([[{ name: "admin" }]]);
+    expect(await run()).toEqual({ status: 422, body: { code: 4221, message: "统一操作没有可操作的普通用户" } });
+    expect(query).toHaveBeenCalledTimes(5);
+  });
+});

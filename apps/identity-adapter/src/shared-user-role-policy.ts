@@ -1,7 +1,20 @@
 import type { TargetAction } from "./shared-user-actions.js";
 
-export const roleLevels: ReadonlyMap<string, number> = new Map([["user", 1], ["manager", 2], ["admin", 3], ["root", 4]]);
+const rolesByLevel = ["user", "manager", "admin", "root"] as const;
+export const roleLevels: ReadonlyMap<string, number> = new Map(rolesByLevel.map((role, i) => [role, i + 1]));
 export const highestLevel = (roles: readonly string[]) => roles.reduce((n, role) => Math.max(n, roleLevels.get(role) ?? 0), 0);
+
+export type CampusRole = Exclude<typeof rolesByLevel[number], "root">;
+
+// Campus managers may manage peers. Only root may select an administrator.
+export function campusRole(actor: readonly string[], target: readonly string[]): CampusRole | undefined {
+  const actorLevel = highestLevel(actor);
+  const targetLevel = highestLevel(target);
+  if (actorLevel < 2 || !targetLevel) return;
+  const role = rolesByLevel[targetLevel - 1];
+  if (role === "root" || (role === "admin" && actorLevel !== 4)) return;
+  return role;
+}
 
 function sameRoles(roles: readonly string[], expected: unknown) {
   if (expected === undefined) return true;

@@ -7,7 +7,8 @@ import {
   authorizeSharedPermission, directRoles, hasExistingAccountData, lockUser, type SharedUserRow
 } from "./shared-user-permissions.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
-import { assignedRoles, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
+import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
+import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
 export { authorizeSharedPermission };
 
@@ -19,10 +20,6 @@ type Context = Command & { conn: PoolConnection; actor: SharedUserRow; roles: st
 const now = () => Math.floor(Date.now() / 1000);
 const str = (value: unknown) => typeof value === "string" ? value : "";
 const optional = (value: unknown) => str(value).trim() || null;
-function idOf(value: unknown): number {
-  return (typeof value === "number" || typeof value === "string") && /^[1-9]\d*$/.test(String(value)) &&
-    Number.isSafeInteger(+value) ? +value : 0;
-}
 
 const success = (body: unknown, revokeUserIds?: number[]): Result =>
   revokeUserIds?.length ? { status: 200, body, revokeUserIds } : { status: 200, body };
@@ -35,8 +32,8 @@ const denied = () => failure(403, 2003, "没有权限执行此操作");
 const stale = () => failure(409, 4090, "账号权限或组织已变更，请刷新后重试");
 const invalid = (message: string) => failure(400, 4001, message);
 
-async function rows(conn: PoolConnection, sql: string, ...args: (number | string | number[])[]) {
-  return (await conn.query<RowDataPacket[]>(sql, args))[0];
+async function rows<T extends RowDataPacket = RowDataPacket>(conn: PoolConnection, sql: string, ...args: (number | string | number[])[]) {
+  return (await conn.query<T[]>(sql, args))[0];
 }
 async function write(conn: PoolConnection, sql: string, ...args: (number | string | null | Fields)[]) {
   return (await conn.query<ResultSetHeader>(sql, args))[0];
@@ -116,11 +113,6 @@ async function updateProfile({ conn, actor, roles, body }: Context): Promise<Res
     emailBind: email ? { email, verified: !!verifiedAt, verifiedAt,
       verifiedAtFormatted: verifiedAt ? new Date((Number(verifiedAt) + 28800) * 1000).toISOString().slice(0, 19).replace("T", " ") : null } : null
   } });
-}
-
-function sortedIds(input: unknown): number[] | undefined {
-  if (!Array.isArray(input) || !input.every(idOf)) return undefined;
-  return [...new Set(input.map(Number))].sort((a, b) => a - b);
 }
 
 async function validateOrganizations(conn: PoolConnection, input: unknown): Promise<number[] | Result> {
@@ -384,14 +376,20 @@ async function organization(ctx: Context, operation: OrganizationOperation): Pro
   return ok({ ...existing, title });
 }
 
-function campusIds(value: unknown): unknown {
-  if (value == null || (typeof value === "string" && !value.trim())) return [];
-  if (typeof value !== "string") return value;
-  try {
-    const parsed = JSON.parse(value);
-    if (Array.isArray(parsed)) return parsed;
-  } catch { /* Existing callers can also send comma-separated identifiers. */ }
-  return value.trim().split(",");
+type CampusMember = Pick<SharedUserRow, "id" | "username" | "email">;
+
+async function lockCampusMembers({ conn, actorId, roles }: Context, org: number, requested: number[]) {
+  const selected = requested.length ? " AND u.id IN (?)" : "";
+  const members = await rows<RowDataPacket & CampusMember>(conn,
+    `SELECT u.id,u.username,u.email FROM user u JOIN user_organization o ON o.user_id=u.id
+      WHERE o.organization_id=? AND u.id<>?${selected} ORDER BY u.username,u.id FOR UPDATE`,
+    org, actorId, ...(requested.length ? [requested] : []));
+  const manageable = new Map<number, CampusCandidate<CampusMember>>();
+  for (const user of members) {
+    const role = campusRole(roles, await directRoles(conn, user.id));
+    if (role) manageable.set(+user.id, { user, role });
+  }
+  return manageable;
 }
 
 async function campusPassword(ctx: Context): Promise<Result> {
@@ -405,32 +403,13 @@ async function campusPassword(ctx: Context): Promise<Result> {
     "SELECT user_id FROM user_organization WHERE user_id=? AND organization_id=? LOCK IN SHARE MODE", actorId, org)).length) {
     return failure(403, 2003, "不能管理非本组织账号");
   }
-  const ids = campusIds(body.user_ids);
-  if (!Array.isArray(ids)) return failure(422, 4220, "user_ids 必须为数组");
-  if (!ids.every(idOf)) return failure(422, 4220, "user_ids 仅允许正整数");
-  const requested = [...new Set(ids.map(Number))];
-  const batch = requested.length !== 1 || ["batch", "bulk", "all"].includes(str(body.operation_scope).trim().toLowerCase());
-  const selected = requested.length ? " AND u.id IN (?)" : "";
-  const members = await rows(conn,
-    `SELECT u.id,u.username,u.email FROM user u JOIN user_organization o ON o.user_id=u.id
-      WHERE o.organization_id=? AND u.id<>?${selected} ORDER BY u.username,u.id FOR UPDATE`,
-    org, actorId, ...(requested.length ? [requested] : []));
-  const manageable = new Map<number, { user: RowDataPacket; level: number }>();
-  for (const user of members) {
-    const level = highestLevel(await directRoles(conn, user.id));
-    if (level > 0 && level < (actorLevel === 4 ? 4 : 3)) manageable.set(+user.id, { user, level });
-  }
-  const skipped: Body[] = [];
-  const targets: RowDataPacket[] = [];
-  for (const id of requested.length ? requested : manageable.keys()) {
-    const candidate = manageable.get(id);
-    if (!candidate) return failure(403, 2003, "存在不可管理的目标账号", { data: { user_id: id } });
-    if (batch && candidate.level !== 1) {
-      skipped.push({ user_id: id, username: candidate.user.username, role: candidate.level === 3 ? "admin" : "manager",
-        reason: "统一操作不处理 root/admin/manager 账号" });
-    } else targets.push(candidate.user);
-  }
-  if (!targets.length) return failure(422, 4221, batch ? "统一操作没有可操作的普通用户" : "没有可操作的目标账号");
+  const selection = parseCampusSelection(body.user_ids, body.operation_scope);
+  if ("error" in selection) return failure(422, 4220, selection.error);
+  const members = await lockCampusMembers(ctx, org, selection.requested);
+  const plan = selectCampusTargets(selection, members);
+  if ("deniedId" in plan) return failure(403, 2003, "存在不可管理的目标账号", { data: { user_id: plan.deniedId } });
+  const { targets, skipped } = plan;
+  if (!targets.length) return failure(422, 4221, selection.batch ? "统一操作没有可操作的普通用户" : "没有可操作的目标账号");
   const password = str(body.password);
   if (!password) return failure(422, 4220, "password 不能为空");
   const results: Body[] = [];

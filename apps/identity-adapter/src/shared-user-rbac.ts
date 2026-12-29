@@ -45,20 +45,23 @@ export function hasSharedGrant({ route, paths, namedPermission }: PermissionChec
     if (row.parent) node.parents.push(row.parent);
     nodes.set(row.name, node);
   }
-  let deniedByPersonRule = false;
-  function granted(name: string, seen: Set<string>): boolean {
-    const node = nodes.get(name);
-    if (!node || seen.has(name) || node.rule === "unknown") return false;
-    seen.add(name);
-    // PersonRule only accepts POST by a privileged actor. Other methods
-    // abort the original mdm check before a broader wildcard can grant it.
-    if (node.rule === "person" && (route !== "v1/person/create" ||
-        !["root", "admin", "manager"].some(role => nodes.get(role)?.assigned))) {
-      deniedByPersonRule = true;
-      return false;
+  // Routes and named grants each need their own proof, even if they share
+  // ancestors. Within a proof, visit each node once in the original DFS order.
+  function granted(names: readonly string[]): boolean {
+    const seen = new Set<string>();
+    const pending = names.slice().reverse();
+    while (pending.length) {
+      const name = pending.pop()!;
+      const node = nodes.get(name);
+      if (!node || seen.has(name) || node.rule === "unknown") continue;
+      seen.add(name);
+      // A failed PersonRule aborts the whole check, including wider wildcards.
+      if (node.rule === "person" && (route !== "v1/person/create" ||
+          !["root", "admin", "manager"].some(role => nodes.get(role)?.assigned))) return false;
+      if (node.assigned) return true;
+      for (let i = node.parents.length - 1; i >= 0; i--) pending.push(node.parents[i]);
     }
-    return node.assigned || node.parents.some(parent => granted(parent, seen));
+    return false;
   }
-  const routesOk = paths.some(name => granted(name, new Set()));
-  return routesOk && (!namedPermission || granted(namedPermission, new Set())) && !deniedByPersonRule;
+  return granted(paths) && (!namedPermission || granted([namedPermission]));
 }
