@@ -1,4 +1,4 @@
-import { legacyRbacSnapshot, type LegacyRbacSnapshot } from "./legacy-rbac-snapshot.js";
+import { legacyRbacSnapshot, type LegacyRbacSnapshot, type LegacyRbacSubjects } from "./legacy-rbac-snapshot.js";
 import { legacyProfileInfo, legacyUserBatch } from "./legacy-user-batch.js";
 import { legacyRoleUserMatch, managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
@@ -87,7 +87,8 @@ export interface LegacyUserListInput {
 }
 
 export type LegacyProfile = Pick<LegacyUserReadModel, "id" | "username" | "nickname" | "status" | "userInfo">;
-export type LegacyProfileSelection = { ids: readonly number[] } | LegacyUserListInput;
+export type LegacyUserSelection = { ids: readonly number[] } | LegacyUserListInput;
+type ReadRows = (sql: string, params?: unknown[]) => Promise<RowDataPacket[]>;
 
 export const LEGACY_ORGANIZATION_CANDIDATE_SOURCE_SNAPSHOT_CONTRACT =
   "legacy-organization-candidate-source-snapshot/v1" as const;
@@ -282,19 +283,18 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     };
   }
 
-  private async readUserList(ids: number[]): Promise<LegacyUserReadModel[]> {
+  private async readUserList(ids: number[], read: ReadRows = this.query.bind(this)): Promise<LegacyUserReadModel[]> {
     if (!ids.length) return [];
     const options = {
       firstProfile: this.config.sharedWritePhase !== "off",
-      includeOrganizations: await this.tableExists("organization") && await this.tableExists("user_organization")
+      includeOrganizations: await this.tableExists("organization", read) && await this.tableExists("user_organization", read)
     };
     const users: LegacyUserReadModel[] = [];
     // Management pages contain at most 100 users. Cursor and organization
     // reads can be larger, so keep their IN lists and pool usage bounded too.
     const batchSize = 100;
     for (let i = 0; i < ids.length; i += batchSize) {
-      const batch = await legacyUserBatch(ids.slice(i, i + batchSize),
-        (sql, params) => this.query<RowDataPacket[]>(sql, params), options);
+      const batch = await legacyUserBatch(ids.slice(i, i + batchSize), read, options);
       for (const { user, roles, organizations } of batch) {
         users.push(normalizeUser(user, legacyRoleNamesFromAssignments(roles), organizations.map(normalizeOrganization)));
       }
@@ -302,7 +302,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     return users;
   }
 
-  async listProfiles(input: LegacyProfileSelection): Promise<LegacyProfile[]> {
+  async listProfiles(input: LegacyUserSelection): Promise<LegacyProfile[]> {
     if (!this.pool || ("ids" in input && !input.ids.length)) return [];
 
     // Select the page and its data in one statement so a concurrent update
@@ -529,14 +529,29 @@ export class LegacyIdentityReader implements OnModuleDestroy {
   }
 
   async withRbacSnapshot<T>(work: (snapshot: LegacyRbacSnapshot) => Promise<T>): Promise<T> {
+    return this.withLegacySnapshot(read => work(legacyRbacSnapshot(read)));
+  }
+
+  async withReconciliationSnapshot<T>(
+    selection: LegacyUserSelection,
+    work: (users: LegacyUserReadModel[], permissions: () => Promise<LegacyRbacSubjects>) => Promise<T>
+  ): Promise<T> {
+    return this.withLegacySnapshot(async read => {
+      const rbac = legacyRbacSnapshot(read);
+      const ids = "ids" in selection ? [...selection.ids] : await rbac.userIds(selection);
+      const users = await this.readUserList(ids, read);
+      return work(users, () => rbac.subjects(users.map(user => user.id)));
+    });
+  }
+
+  private async withLegacySnapshot<T>(work: (read: ReadRows) => Promise<T>): Promise<T> {
     if (!this.pool) throw new Error("Legacy database is not configured for RBAC.");
     return withMysqlTransaction(await this.pool.getConnection(), async connection => {
-      const view = legacyRbacSnapshot(async (sql, values = []) => {
+      return work(async (sql, values = []) => {
         assertReadonlySql(sql);
         const [rows] = await connection.query<RowDataPacket[]>(sql, values);
         return rows;
       });
-      return work(view);
     }, { mode: "snapshot" });
   }
 
@@ -629,12 +644,12 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     return rows.map(normalizeOrganization);
   }
 
-  private async tableExists(tableName: string): Promise<boolean> {
+  private async tableExists(tableName: string, read: ReadRows = this.query.bind(this)): Promise<boolean> {
     if (!this.pool) {
       return false;
     }
 
-    const rows = await this.query<RowDataPacket[]>("SHOW TABLES LIKE ?", [tableName]);
+    const rows = await read("SHOW TABLES LIKE ?", [tableName]);
     return rows.length > 0;
   }
 

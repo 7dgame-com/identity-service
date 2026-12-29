@@ -44,7 +44,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         `CREATE TABLE user_info (id INT PRIMARY KEY AUTO_INCREMENT,user_id INT,info JSON,avatar_id INT,
           gold INT DEFAULT 0,points INT DEFAULT 0,FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)`,
         "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80))",
-        "CREATE TABLE auth_item(name VARCHAR(100) PRIMARY KEY,type INT,rule_name VARCHAR(100))",
+        "CREATE TABLE auth_item(name VARCHAR(100) PRIMARY KEY,type INT,description TEXT,rule_name VARCHAR(100))",
         "CREATE TABLE auth_rule(name VARCHAR(100) PRIMARY KEY,data BLOB)",
         "CREATE TABLE auth_item_child(parent VARCHAR(100),child VARCHAR(100),PRIMARY KEY(parent,child))",
         // Exercise a text ID collation different from mysql2's connection default.
@@ -131,6 +131,27 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect((await command("v1/auth/touch", 5, { id: 6 })).status).toBe(403);
     for (let i = 0; i < 2; i++) expect((await command("v1/auth/touch", 5, { id: 5 })).status).toBe(200);
     expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
+  });
+
+  it("keeps role memberships and permissions on the same snapshot during reconciliation", async () => {
+    const reader = new LegacyIdentityReader();
+    try {
+      await reader.withReconciliationSnapshot({ ids: [6, 5, 6, 1000] }, async (users, permissions) => {
+        expect(users.map(user => user.id)).toEqual([6, 5, 6]);
+        expect(users[0]).toMatchObject({ roles: ["user"], userInfo: { original: 101 }, organizations: [{ id: 1 }] });
+        await conn.query("INSERT INTO auth_assignment (user_id,item_name) VALUES ('6','extra')");
+        await conn.commit();
+        expect((await permissions()).permissionsFor(6)).toEqual([]);
+      });
+      await reader.withReconciliationSnapshot({ afterId: 5, limit: 1 }, async (users, permissions) => {
+        expect(users.map(user => user.id)).toEqual([6]);
+        expect((await permissions()).permissionsFor(6)).toMatchObject([{ name: "extra", source: "direct" }]);
+      });
+    } finally {
+      await reader.onModuleDestroy();
+      await conn.query("DELETE FROM auth_assignment WHERE user_id='6' AND item_name='extra'");
+      await conn.commit();
+    }
   });
 
   it("reconciles one profile per account for both explicit IDs and cursor pages", async () => {

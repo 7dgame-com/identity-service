@@ -17,10 +17,18 @@ import type { ShadowIdentity } from "./iam-shadow-snapshot.js";
 import { calculateEffectivePermissions, compilePermissionPolicy, createIamPermissionPolicySnapshot } from "./iam-permission-model.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
+import type { LegacyRbacSubjects } from "./legacy-rbac-snapshot.js";
 import { sanitizeMetadata } from "./login-audit.service.js";
 
 type IamViewScope = "user" | "role" | "permission" | "organization" | "plugin";
 type IamReconciliationScope = IamViewScope;
+
+function missingLegacyUser() {
+  return new NotFoundException({
+    code: "IAM_USER_NOT_FOUND",
+    message: "IAM user was not found in the current legacy source."
+  });
+}
 
 const reconciliationScopes = ["user", "role", "permission", "organization", "plugin"] as const;
 const rolePermissionMaterializationScopes = ["role", "organization"] as const;
@@ -549,34 +557,47 @@ export class IamService implements OnApplicationBootstrap {
       this.assertRolePermissionMaterializationAllowed(input, scopes, limit, applyShadow);
     }
     const runKey = input.runKey ?? `iam-reconciliation:${randomUUID()}`;
-    const users = await this.loadReconciliationUsers(input, limit);
-    const batch = this.reconciliationBatchMetadata(input, users, limit);
     const mode = dryRun ? "dry-run" : "shadow";
-    const audit = { dryRun, applyShadow, scopes, limit, batch };
-    const attempt = dryRun ? null : await this.repository.createReconciliationRun({
-      runKey,
-      scope: scopes.join(","),
-      mode,
-      metadata: this.runMetadata({ ...audit, userCount: users.length })
-    });
-
+    const selection = input.legacyUserIds
+      ? { ids: input.legacyUserIds }
+      : { afterId: input.afterLegacyUserId ?? 0, limit };
+    let registration: { attempt: string; sampleCount: number; audit: Record<string, unknown> } | undefined;
+    let source: { users: LegacyUserReadModel[]; batch: Record<string, unknown>; permissions: LegacyRbacSubjects | null };
     const progress = { shadowWriteCount: 0 };
-    let stage = "shadow";
+    let stage = "comparison";
     let items: IamReconciliationItemInput[] = [];
     let counts = reconciliationCounts(summarizeItems(items));
     const finish = (status: "succeeded" | "failed", details: Record<string, unknown>) => {
-      if (!attempt) return;
+      if (!registration) return;
+      const { attempt, sampleCount, audit } = registration;
       return this.repository.finishReconciliationRun({
-        runKey, status, sampleCount: users.length,
+        runKey, status, sampleCount,
         mismatchCount: counts.mismatchCount, p0Count: counts.p0Count, p1Count: counts.p1Count,
         metadata: this.runMetadata({ ...audit, ...progress, ...details })
       }, attempt, status === "succeeded" ? items : []);
     };
 
     try {
-      if (!dryRun && applyShadow) await this.applyShadow(users, scopes, progress);
+      source = await this.legacyReader.withReconciliationSnapshot(selection, async (users, loadPermissions) => {
+        if (input.legacyUserIds && users.length !== input.legacyUserIds.length) throw missingLegacyUser();
+        const batch = this.reconciliationBatchMetadata(input, users, limit);
+        if (!dryRun) {
+          const audit = { dryRun, applyShadow, scopes, limit, batch };
+          const attempt = await this.repository.createReconciliationRun({
+            runKey, scope: scopes.join(","), mode,
+            metadata: this.runMetadata({ ...audit, userCount: users.length })
+          });
+          registration = { attempt, sampleCount: users.length, audit };
+        }
+        const permissions = scopes.includes("permission") && users.length ? await loadPermissions() : null;
+        return { users, batch, permissions };
+      });
+      // Release the legacy snapshot before writing any shadow data. A
+      // failed source read still closes its registered attempt with zero writes.
+      stage = "shadow";
+      if (!dryRun && applyShadow) await this.applyShadow(source.users, scopes, progress);
       stage = "comparison";
-      items = await this.collectReconciliationItems(runKey, users, scopes);
+      items = await this.collectReconciliationItems(runKey, source.users, scopes, source.permissions);
       counts = reconciliationCounts(summarizeItems(items));
       stage = "result";
       await finish("succeeded", { safetyGatePassed: counts.p0Count === 0 && counts.p1Count === 0 });
@@ -598,11 +619,11 @@ export class IamService implements OnApplicationBootstrap {
       reconciliationEnabled: this.config.iam.reconciliationEnabled,
       scopes,
       summary: {
-        sampledUsers: users.length,
+        sampledUsers: source.users.length,
         ...counts,
         ...progress
       },
-      batch,
+      batch: source.batch,
       safetyGate: {
         passed: counts.p0Count === 0 && counts.p1Count === 0,
         p0BlocksCutover: true,
@@ -775,12 +796,7 @@ export class IamService implements OnApplicationBootstrap {
     }
 
     const user = await this.legacyReader.getUserById(legacyUserId);
-    if (!user) {
-      throw new NotFoundException({
-        code: "IAM_USER_NOT_FOUND",
-        message: "IAM user was not found in the current legacy source."
-      });
-    }
+    if (!user) throw missingLegacyUser();
 
     if (requireActive && this.config.sharedWritePhase !== "off" && user.status !== 10) {
       throw new UnauthorizedException({ code: "IAM_USER_INACTIVE", message: "User account is inactive." });
@@ -921,18 +937,6 @@ export class IamService implements OnApplicationBootstrap {
     return parsed.data;
   }
 
-  private async loadReconciliationUsers(input: IamReconciliationInput, limit: number): Promise<LegacyUserReadModel[]> {
-    if (input.legacyUserIds?.length) {
-      const users = await Promise.all(input.legacyUserIds.map((id) => this.requireLegacyUser(id)));
-      return users;
-    }
-
-    return this.legacyReader.listUsers({
-      afterId: input.afterLegacyUserId ?? 0,
-      limit
-    });
-  }
-
   private async applyShadow(
     users: LegacyUserReadModel[],
     scopes: IamReconciliationScope[],
@@ -976,13 +980,11 @@ export class IamService implements OnApplicationBootstrap {
   private async collectReconciliationItems(
     runKey: string,
     users: LegacyUserReadModel[],
-    scopes: IamReconciliationScope[]
+    scopes: IamReconciliationScope[],
+    permissionsByUser: LegacyRbacSubjects | null
   ): Promise<IamReconciliationItemInput[]> {
     const items: IamReconciliationItemInput[] = [];
     const ids = users.map(user => user.id);
-    const permissionsByUser = scopes.includes("permission") && ids.length
-      ? await this.legacyReader.withRbacSnapshot(view => view.subjects(ids))
-      : null;
     const snapshot = await this.repository.readShadowSnapshot(ids, scopes);
     for (const user of users) {
       const identity = snapshot.users.get(user.id) ?? null;

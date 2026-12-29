@@ -1,5 +1,5 @@
 import type { IdentityShadowRelations } from "../src/iam-shadow-writer.js";
-import type { LegacyRbacSnapshot } from "../src/legacy-rbac-snapshot.js";
+import type { LegacyRbacSnapshot, LegacyRbacSubjects } from "../src/legacy-rbac-snapshot.js";
 import "reflect-metadata";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { INestApplication, Logger } from "@nestjs/common";
@@ -31,7 +31,7 @@ import { JwtIssuerService } from "../src/jwt-issuer.service.js";
 import {
   LegacyIdentityReader,
   legacyRoleNamesFromAssignments,
-  type LegacyProfileSelection,
+  type LegacyUserSelection,
   type LegacyUserReadModel
 } from "../src/legacy-identity.reader.js";
 import { LegacySessionRevocationService } from "../src/legacy-session-revocation.service.js";
@@ -179,7 +179,7 @@ class FakeLegacyIdentityReader {
     };
   }
 
-  async listProfiles(input: LegacyProfileSelection) {
+  async listProfiles(input: LegacyUserSelection) {
     if (!("ids" in input)) return this.listUsers(input);
     const users = await Promise.all(input.ids.map(id => this.getUserById(id)));
     return users.filter(user => user !== null);
@@ -252,6 +252,14 @@ class FakeLegacyIdentityReader {
       { name: "course.manage", description: "Manage courses", source: "role-child" as const },
       { name: "plugin.open", description: "Open plugins", source: "direct" as const }
     ];
+  }
+
+  async withReconciliationSnapshot<T>(
+    input: LegacyUserSelection,
+    work: (users: LegacyUserReadModel[], permissions: () => Promise<LegacyRbacSubjects>) => Promise<T>
+  ) {
+    const users = await this.listProfiles(input);
+    return work(users, () => this.withRbacSnapshot(view => view.subjects(users.map(user => user.id))));
   }
 
   async withRbacSnapshot<T>(work: (view: LegacyRbacSnapshot) => Promise<T>) {

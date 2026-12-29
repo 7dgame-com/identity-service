@@ -12,9 +12,11 @@ const run = { dryRun: false, scopes: ["user"], runKey: "iam-failure-fixture" };
 const failure = new Error("synthetic private value");
 
 function subject() {
+  const permissions = vi.fn();
+  const users = [{ id: 1 }, { id: 2 }];
   const reader = {
     isConfigured: () => true,
-    listUsers: async () => [{ id: 1 }, { id: 2 }]
+    withReconciliationSnapshot: vi.fn(async (_selection, work) => work(users, permissions))
   };
   const repository = {
     isConfigured: () => true,
@@ -26,10 +28,46 @@ function subject() {
   const service = new IamService(
     repository as unknown as IamRepository, reader as unknown as LegacyIdentityReader, {} as JwtIssuerService
   );
-  return { repository, service };
+  return { repository, service, permissions, reader };
 }
 
 describe("reconciliation failure handling", () => {
+  it("rejects missing explicit users before registering or writing a partial batch", async () => {
+    const { repository, service, permissions, reader } = subject();
+    await expect(service.reconcile({ ...run, legacyUserIds: [1, 2, 1000] })).rejects.toMatchObject({
+      status: 404, response: { code: "IAM_USER_NOT_FOUND" }
+    });
+    expect(reader.withReconciliationSnapshot).toHaveBeenCalledWith({ ids: [1, 2, 1000] }, expect.any(Function));
+    expect(permissions).not.toHaveBeenCalled();
+    expect(repository.createReconciliationRun).not.toHaveBeenCalled();
+    expect(repository.upsertIdentityUserShadow).not.toHaveBeenCalled();
+    expect(repository.finishReconciliationRun).not.toHaveBeenCalled();
+  });
+
+  it("records a failed permission read before any shadow writes", async () => {
+    const { repository, service, permissions } = subject();
+    permissions.mockRejectedValueOnce(failure);
+    await expect(service.reconcile({ ...run, scopes: ["user", "permission"] })).rejects.toBe(failure);
+    expect(repository.upsertIdentityUserShadow).not.toHaveBeenCalled();
+    expect(repository.finishReconciliationRun).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", sampleCount: 2, metadata: expect.objectContaining({ error: "comparison_failed", shadowWriteCount: 0 })
+    }), "fixture-attempt", []);
+  });
+
+  it("closes the registered attempt if releasing its source snapshot fails", async () => {
+    const { repository, service, reader, permissions } = subject();
+    reader.withReconciliationSnapshot.mockImplementationOnce(async (_selection, work) => {
+      await work([{ id: 1 }], permissions);
+      throw failure;
+    });
+    await expect(service.reconcile(run)).rejects.toBe(failure);
+    expect(repository.upsertIdentityUserShadow).not.toHaveBeenCalled();
+    expect(permissions).not.toHaveBeenCalled();
+    expect(repository.finishReconciliationRun).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", sampleCount: 1, metadata: expect.objectContaining({ shadowWriteCount: 0 })
+    }), "fixture-attempt", []);
+  });
+
   it.each(["shadow", "comparison", "result"])("closes a failed %s stage and records confirmed work only", async stage => {
     const { repository, service } = subject();
     if (stage === "shadow") repository.upsertIdentityUserShadow.mockResolvedValueOnce(1).mockRejectedValueOnce(failure);
