@@ -51,6 +51,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         ...["edu_class", "edu_school", "`group`"].map(table =>
           "CREATE TABLE " + table + " (id INT PRIMARY KEY, user_id INT, image_id INT, " +
           "FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE CASCADE)"),
+        "ALTER TABLE edu_school ADD principal_id INT, ADD FOREIGN KEY (principal_id) REFERENCES user(id) ON DELETE CASCADE",
         "CREATE TABLE space (id INT PRIMARY KEY, user_id INT, image_id INT, file_id INT, mesh_id INT NOT NULL, " +
           "FOREIGN KEY (mesh_id) REFERENCES file(id) ON DELETE CASCADE, FOREIGN KEY (file_id) REFERENCES file(id) ON DELETE SET NULL, " +
           "FOREIGN KEY (image_id) REFERENCES file(id) ON DELETE SET NULL)",
@@ -315,6 +316,20 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await remove()).toMatchObject({ status: 200, revokeUserIds: [4] });
     expect(await read("SELECT id FROM verse")).toEqual([{ id: 7 }]);
     expect(await read("SELECT image_id,mesh_id FROM space")).toEqual([{ image_id: null, mesh_id: 8 }]);
+  });
+
+  it.each(["v1/person/delete", plugin + "delete-user"])("%s keeps a school when its principal is removed", async action => {
+    await conn.query("INSERT INTO edu_school(id,principal_id) VALUES(1,4),(2,4)");
+    const remove = () => command(action, 1, { id: 4 }, { id: "4" });
+    for (const id of [1, 2]) {
+      const result = await remove();
+      expect(result).toMatchObject({ status: 409, body: { code: action.startsWith(plugin) ? 4091 : 0 } });
+      expect(result.revokeUserIds).toBeUndefined();
+      expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='4'")).toHaveLength(2);
+      await conn.query("UPDATE edu_school SET principal_id=? WHERE id=?", [id === 1 ? 5 : null, id]);
+    }
+    expect(await remove()).toMatchObject({ status: 200, revokeUserIds: [4] });
+    expect(await read("SELECT principal_id FROM edu_school ORDER BY id")).toEqual([{ principal_id: 5 }, { principal_id: null }]);
   });
 
   it.each(["v1/person/delete", plugin + "delete-user"])("%s only clears the avatar of another account", async action => {
