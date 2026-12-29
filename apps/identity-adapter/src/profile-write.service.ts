@@ -1,5 +1,5 @@
 import { parseProfileReconciliationInput, type ProfileReconciliationInput } from "./profile-reconciliation-input.js";
-import { prepareProfileWritePayload } from "./profile-write-payload.js";
+import { hasOverflowingProfileNumber, prepareProfileWritePayload } from "./profile-write-payload.js";
 import { identityAccountStatus } from "./account-status.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
@@ -336,6 +336,7 @@ export class ProfileWriteService {
     }
 
     if (iam.profileWriteMode === "legacy-proxy") {
+      assertForwardableProfile(request.body);
       return this.legacyProxy(request, path, "legacy-proxy");
     }
 
@@ -355,6 +356,7 @@ export class ProfileWriteService {
         });
       }
 
+      assertForwardableProfile(request.body);
       const rolloutDecision = this.dualWriteRolloutDecision(request);
       this.logRolloutDecision(rolloutDecision);
       if (!rolloutDecision.selected) {
@@ -660,6 +662,14 @@ export class ProfileWriteService {
       });
       return legacyResponse;
     }
+  }
+}
+
+function assertForwardableProfile(body: unknown) {
+  // JSON.stringify would turn an overflow into null in both the operation
+  // key and the forwarded request, before the upstream can reject it.
+  if (hasOverflowingProfileNumber(body)) {
+    throw new HttpException({ name: "Bad Request", message: "用户资料无效", code: 0, status: 400 }, 400);
   }
 }
 

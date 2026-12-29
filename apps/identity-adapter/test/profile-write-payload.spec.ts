@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProfileWriteService } from "../src/profile-write.service.js";
 import { profileWriteRequestFingerprint } from "../src/profile-write-operation.repository.js";
 
-function fixture(status = 200) {
-  vi.stubEnv("IDENTITY_IAM_PROFILE_WRITE_MODE", "dual-write");
+function fixture(status = 200, mode = "dual-write") {
+  vi.stubEnv("IDENTITY_IAM_PROFILE_WRITE_MODE", mode);
   vi.stubEnv("IDENTITY_IAM_PROFILE_WRITE_DUAL_WRITE_EXECUTION_ENABLED", "true");
   vi.stubEnv("IDENTITY_IAM_PROFILE_WRITE_ROLLOUT_MODE", "full");
   vi.stubEnv("IDENTITY_IAM_PROFILE_WRITE_LEGACY_API_BASE_URL", "http://legacy.invalid");
@@ -121,5 +121,41 @@ describe("dual-write profile payloads", () => {
     expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify(body));
     expect(JSON.stringify(begin.mock.calls)).not.toContain("private-value");
     expect(write).not.toHaveBeenCalled();
+  });
+
+  it("forwards invalid structured info without making the pending JSON column fail first", async () => {
+    const { submit, begin, fetchMock, write } = fixture(400);
+    const body = { nickname: "valid", info: { nested: ["\ud900"] } };
+    await expect(submit(body)).rejects.toMatchObject({ status: 400 });
+    expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify(body));
+    const op = begin.mock.calls[0][0];
+    expect(op.operationKey).toContain(profileWriteRequestFingerprint(body).slice(0, 48));
+    expect(op.metadata).toMatchObject({ redactedBody: { nickname: "valid" } });
+    expect(JSON.stringify(op.metadata)).not.toContain("\\ud900");
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it("keeps storable fields and ignores malformed extra evidence without changing the original payload", async () => {
+    const { submit, begin, fetchMock, write } = fixture();
+    const info = { language: "中文", text: "🧡", password: "private-value" };
+    const body = { info, ["a".repeat(65536)]: 1, company: { ["🧡".repeat(16384)]: 2 }, extra: "\udc00" };
+    await submit(body);
+    expect(fetchMock.mock.calls[0][1].body).toBe(JSON.stringify(body));
+    const expected = { info: { ...info, password: "[redacted]" } };
+    expect((begin.mock.calls[0][0].metadata as { redactedBody: unknown }).redactedBody).toEqual(expected);
+    expect(write.mock.calls[0][0].metadata.profile).toEqual(expected);
+  });
+
+  it.each(["legacy-proxy", "dual-write"])("rejects overflowing profile numbers before %s can serialize them as null", async mode => {
+    const { submit, begin, fetchMock, write } = fixture(200, mode);
+    for (const value of [Infinity, -Infinity]) {
+      await expect(submit({ info: [{ value }] })).rejects.toMatchObject({
+        status: 400, response: { status: 400, name: "Bad Request", code: 0, message: "用户资料无效" }
+      });
+    }
+    expect(begin).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    await expect(submit({ info: [null, 1e200] })).resolves.toMatchObject({ status: 200 });
   });
 });

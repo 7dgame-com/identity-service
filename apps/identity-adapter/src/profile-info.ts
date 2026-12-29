@@ -4,7 +4,7 @@ function parse(text: string): unknown {
 
 // MySQL JSON accepts valid surrogate pairs, up to 100 nested containers
 // and 65,535 UTF-8 bytes per key. Serialization loses non-finite numbers.
-function isStorableJson(value: unknown, depth = 0): boolean {
+export function isStorableJson(value: unknown, depth = 0): boolean {
   if (typeof value === "string") return !/[\uD800-\uDFFF]/u.test(value);
   if (typeof value === "number") return Number.isFinite(value);
   if (value === null || typeof value === "boolean") return true;
