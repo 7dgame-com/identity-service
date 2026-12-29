@@ -74,6 +74,10 @@ export function calculateEffectivePermissions(
   policy: IamPermissionPolicySnapshot,
   assignments: readonly string[]
 ): IamEffectivePermissionResult {
+  return compilePermissionPolicy(policy)(assignments);
+}
+
+export function compilePermissionPolicy(policy: IamPermissionPolicySnapshot) {
   const itemByName = new Map<string, IamPolicyItemInput>([
     ...policy.roles.map((item) => [item.name, item] as const),
     ...policy.permissions.map((item) => [item.name, item] as const)
@@ -85,46 +89,47 @@ export function calculateEffectivePermissions(
     childrenByParent.set(relation.parent, children);
   }
 
-  const permissions = new Set<string>();
-  const unknownAssignments: string[] = [];
-  const visited = new Set<string>();
-  const queue: string[] = [];
-  for (const rawAssignment of assignments) {
-    const assignment = rawAssignment.trim();
-    if (!assignment) {
-      continue;
+  return (assignments: readonly string[]): IamEffectivePermissionResult => {
+    const permissions = new Set<string>();
+    const unknownAssignments: string[] = [];
+    const visited = new Set<string>();
+    const queue: string[] = [];
+    for (const rawAssignment of assignments) {
+      const assignment = rawAssignment.trim();
+      if (!assignment) {
+        continue;
+      }
+      if (!itemByName.has(assignment)) {
+        unknownAssignments.push(assignment);
+        continue;
+      }
+      queue.push(assignment);
     }
-    if (!itemByName.has(assignment)) {
-      unknownAssignments.push(assignment);
-      continue;
-    }
-    queue.push(assignment);
-  }
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (visited.has(current)) {
-      continue;
-    }
-    visited.add(current);
+    for (const current of queue) {
+      if (visited.has(current)) {
+        continue;
+      }
+      visited.add(current);
 
-    const item = itemByName.get(current);
-    if (!item) {
-      continue;
-    }
-    if (item.type === "permission") {
-      permissions.add(item.name);
-    }
-    for (const child of childrenByParent.get(item.name) ?? []) {
-      if (!visited.has(child)) {
-        queue.push(child);
+      const item = itemByName.get(current);
+      if (!item) {
+        continue;
+      }
+      if (item.type === "permission") {
+        permissions.add(item.name);
+      }
+      for (const child of childrenByParent.get(item.name) ?? []) {
+        if (!visited.has(child)) {
+          queue.push(child);
+        }
       }
     }
-  }
 
-  return {
-    permissions: [...permissions].sort(),
-    unknownAssignments: [...new Set(unknownAssignments)].sort()
+    return {
+      permissions: [...permissions].sort(),
+      unknownAssignments: [...new Set(unknownAssignments)].sort()
+    };
   };
 }
 

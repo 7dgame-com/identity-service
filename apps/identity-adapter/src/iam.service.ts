@@ -13,7 +13,7 @@ import { loadConfig } from "./config.js";
 import { decideIamAuthorization, decideIamAuthzRead, iamAuthzReadiness } from "./iam-authz-read-control.js";
 import { IamReconciliationItemInput, IamReconciliationRunRow, IamRepository } from "./iam.repository.js";
 import { reconciliationCounts, reconciliationPassed } from "./iam-reconciliation-result.js";
-import { calculateEffectivePermissions, createIamPermissionPolicySnapshot } from "./iam-permission-model.js";
+import { calculateEffectivePermissions, compilePermissionPolicy, createIamPermissionPolicySnapshot } from "./iam-permission-model.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, LegacyUserReadModel } from "./legacy-identity.reader.js";
 import { sanitizeMetadata } from "./login-audit.service.js";
@@ -336,50 +336,34 @@ export class IamService implements OnApplicationBootstrap {
     }
 
     const input = this.parsePermissionModelImportInput(rawInput);
-    const policy = createIamPermissionPolicySnapshot(await this.legacyReader.readRbacPolicySnapshot());
-    if (input.apply && !input.expectedChecksum) {
-      throw new BadRequestException({
-        code: "IAM_PERMISSION_MODEL_CHECKSUM_REQUIRED",
-        message: "expectedChecksum is required before applying an IAM permission model candidate."
-      });
-    }
-    if (input.expectedChecksum && input.expectedChecksum !== policy.checksum) {
-      throw new BadRequestException({
-        code: "IAM_PERMISSION_MODEL_CHECKSUM_MISMATCH",
-        message: "The IAM permission model changed since the expected checksum was recorded."
-      });
-    }
-    if (input.apply && !this.config.iam.permissionModelImportEnabled) {
-      throw new NotFoundException({
-        code: "IDENTITY_IAM_PERMISSION_MODEL_IMPORT_DISABLED",
-        message: "IAM permission model candidate import is disabled."
-      });
-    }
-
     const limit = input.limit ?? this.config.iam.reconciliationBatchSize;
-    const users = await this.legacyReader.listUsers({ afterId: input.afterLegacyUserId ?? 0, limit });
-    const comparisons = await Promise.all(
-      users.map(async (user) => {
-        const assignments = await this.legacyReader.listUserRbacAssignments(user.id);
-        const candidate = calculateEffectivePermissions(policy, assignments.map((assignment) => assignment.name));
-        const legacy = await this.legacyReader.listUserPermissions(user.id);
-        const legacyPermissions = normalizeSet(legacy.map((permission) => permission.name));
-        const candidatePermissions = normalizeSet(candidate.permissions);
-        return {
-          user,
-          assignments,
-          unknownAssignments: candidate.unknownAssignments,
-          matchesLegacy: JSON.stringify(legacyPermissions) === JSON.stringify(candidatePermissions)
-        };
-      })
-    );
+    const { policy, ids, subjects } = await this.legacyReader.withRbacSnapshot(async view => {
+      const policy = createIamPermissionPolicySnapshot(await view.policy());
+      this.checkPermissionImport(input, policy.checksum);
+      const ids = await view.userIds({ afterId: input.afterLegacyUserId ?? 0, limit });
+      return { policy, ids, subjects: await view.subjects(ids) };
+    });
+
+    const evaluate = compilePermissionPolicy(policy);
+    const comparisons = ids.map(id => {
+      const assignments = subjects.assignmentsFor(id);
+      const candidate = evaluate(assignments.map(assignment => assignment.name));
+      const legacyPermissions = normalizeSet(subjects.permissionsFor(id).map(permission => permission.name));
+      const candidatePermissions = normalizeSet(candidate.permissions);
+      return {
+        id,
+        assignments,
+        unknownAssignments: candidate.unknownAssignments,
+        matchesLegacy: JSON.stringify(legacyPermissions) === JSON.stringify(candidatePermissions)
+      };
+    });
 
     if (input.apply) {
       await this.repository.upsertPermissionPolicyCandidate(policy, "legacy-import-candidate");
       for (const comparison of comparisons) {
         await this.repository.replaceSubjectAssignments({
-          identityUserId: identityUserIdForLegacy(comparison.user.id),
-          legacyUserId: comparison.user.id,
+          identityUserId: identityUserIdForLegacy(comparison.id),
+          legacyUserId: comparison.id,
           policyChecksum: policy.checksum,
           assignments: comparison.assignments.map((assignment) => ({
             itemName: assignment.name,
@@ -404,8 +388,8 @@ export class IamService implements OnApplicationBootstrap {
       batch: {
         requestedLimit: limit,
         afterLegacyUserId: input.afterLegacyUserId ?? 0,
-        sampledLegacyUserIds: comparisons.map((comparison) => comparison.user.id),
-        nextAfterLegacyUserId: comparisons.length === limit ? comparisons.at(-1)?.user.id ?? null : null
+        sampledLegacyUserIds: ids,
+        nextAfterLegacyUserId: ids.length === limit ? ids.at(-1) ?? null : null
       },
       summary: {
         sampledUsers: comparisons.length,
@@ -425,6 +409,27 @@ export class IamService implements OnApplicationBootstrap {
         ? "run_develop_permission_candidate_shadow_compare"
         : "review_checksum_then_request_candidate_import_window"
     };
+  }
+
+  private checkPermissionImport(input: IamPermissionModelImportInput, checksum: string) {
+    if (input.apply && !input.expectedChecksum) {
+      throw new BadRequestException({
+        code: "IAM_PERMISSION_MODEL_CHECKSUM_REQUIRED",
+        message: "expectedChecksum is required before applying an IAM permission model candidate."
+      });
+    }
+    if (input.expectedChecksum && input.expectedChecksum !== checksum) {
+      throw new BadRequestException({
+        code: "IAM_PERMISSION_MODEL_CHECKSUM_MISMATCH",
+        message: "The IAM permission model changed since the expected checksum was recorded."
+      });
+    }
+    if (input.apply && !this.config.iam.permissionModelImportEnabled) {
+      throw new NotFoundException({
+        code: "IDENTITY_IAM_PERMISSION_MODEL_IMPORT_DISABLED",
+        message: "IAM permission model candidate import is disabled."
+      });
+    }
   }
 
   async permissionCandidateView(legacyUserId: number, checksum: string) {
@@ -1005,6 +1010,9 @@ export class IamService implements OnApplicationBootstrap {
     scopes: IamReconciliationScope[]
   ): Promise<IamReconciliationItemInput[]> {
     const items: IamReconciliationItemInput[] = [];
+    const permissionsByUser = scopes.includes("permission") && users.length
+      ? await this.legacyReader.withRbacSnapshot(view => view.subjects(users.map(user => user.id)))
+      : null;
     for (const user of users) {
       const identity = await this.repository.getIdentityUserByLegacyId(user.id);
       const identityUserId = identity?.id ?? identityUserIdForLegacy(user.id);
@@ -1024,8 +1032,8 @@ export class IamService implements OnApplicationBootstrap {
           })
         );
       }
-      if (scopes.includes("permission")) {
-        const permissions = await this.legacyReader.listUserPermissions(user.id);
+      if (permissionsByUser) {
+        const permissions = permissionsByUser.permissionsFor(user.id);
         items.push(
           this.item(runKey, "permission", "info", user, identityUserId, "permissions", permissions.map((permission) => permission.name), null, {
             message: "Permissions are still derived from legacy Yii RBAC in phase 7 reconciliation readonly mode.",

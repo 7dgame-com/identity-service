@@ -1,3 +1,4 @@
+import { legacyRbacSnapshot, type LegacyRbacSnapshot } from "./legacy-rbac-snapshot.js";
 import { legacyUserBatch } from "./legacy-user-batch.js";
 import { legacyRoleUserMatch, managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
@@ -501,101 +502,25 @@ export class LegacyIdentityReader implements OnModuleDestroy {
   }
 
   async listUserPermissions(userId: number): Promise<LegacyPermission[]> {
-    if (!this.pool) {
-      return [];
-    }
+    if (!this.pool) return [];
+    return this.withRbacSnapshot(view => view.permissions(userId));
+  }
 
-    const assignments = await this.query<RowDataPacket[]>(
-      `SELECT item_name AS itemName
-         FROM auth_assignment
-        WHERE user_id = ?`,
-      [String(userId)]
-    );
-
-    if (assignments.length === 0) {
-      return [];
-    }
-
-    const items = await this.query<RowDataPacket[]>(
-      `SELECT name, description, type
-         FROM auth_item`
-    );
-    const children = await this.query<RowDataPacket[]>(
-      `SELECT parent, child
-         FROM auth_item_child`
-    );
-
-    const itemByName = new Map(items.map((row) => [String(row.name), row]));
-    const childrenByParent = new Map<string, string[]>();
-    for (const row of children) {
-      const parent = String(row.parent);
-      const list = childrenByParent.get(parent) ?? [];
-      list.push(String(row.child));
-      childrenByParent.set(parent, list);
-    }
-
-    const assignedNames = assignments.map((row) => String(row.itemName));
-    const queue = [...assignedNames];
-    const visited = new Set<string>();
-    const directAssignments = new Set(assignedNames);
-    const permissions = new Map<string, LegacyPermission>();
-
-    while (queue.length > 0) {
-      const name = queue.shift()!;
-      if (visited.has(name)) {
-        continue;
-      }
-      visited.add(name);
-
-      const item = itemByName.get(name);
-      if (item && Number(item.type) === 2) {
-        permissions.set(name, {
-          name,
-          description: item.description ?? null,
-          source: directAssignments.has(name) ? "direct" : "role-child"
-        });
-      }
-
-      for (const child of childrenByParent.get(name) ?? []) {
-        if (!visited.has(child)) {
-          queue.push(child);
-        }
-      }
-    }
-
-    return [...permissions.values()].sort((a, b) => a.name.localeCompare(b.name));
+  async withRbacSnapshot<T>(work: (snapshot: LegacyRbacSnapshot) => Promise<T>): Promise<T> {
+    if (!this.pool) throw new Error("Legacy database is not configured for RBAC.");
+    return withMysqlTransaction(await this.pool.getConnection(), async connection => {
+      const view = legacyRbacSnapshot(async (sql, values = []) => {
+        assertReadonlySql(sql);
+        const [rows] = await connection.query<RowDataPacket[]>(sql, values);
+        return rows;
+      });
+      return work(view);
+    }, { mode: "snapshot" });
   }
 
   async readRbacPolicySnapshot(): Promise<LegacyRbacPolicySnapshot> {
-    if (!this.pool) {
-      return { items: [], relations: [] };
-    }
-
-    const [items, relations] = await Promise.all([
-      this.query<RowDataPacket[]>(
-        `SELECT name, description, type
-           FROM auth_item
-          WHERE type IN (1, 2)
-          ORDER BY name ASC`
-      ),
-      this.query<RowDataPacket[]>(
-        `SELECT parent, child
-           FROM auth_item_child
-          ORDER BY parent ASC, child ASC`
-      )
-    ]);
-
-    return {
-      items: items.map((row) => ({
-        name: String(row.name),
-        type: Number(row.type) === 1 ? "role" : "permission",
-        description: row.description ?? null
-      })),
-      relations: relations.map((row) => ({
-        parent: String(row.parent),
-        child: String(row.child)
-      }))
-    };
+    if (!this.pool) return { items: [], relations: [] };
+    return this.withRbacSnapshot(view => view.policy());
   }
 
   async listUserRbacAssignments(userId: number): Promise<LegacyRbacAssignment[]> {

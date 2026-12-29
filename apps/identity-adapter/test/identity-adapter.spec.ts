@@ -1,3 +1,4 @@
+import type { LegacyRbacSnapshot } from "../src/legacy-rbac-snapshot.js";
 import "reflect-metadata";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { INestApplication, Logger } from "@nestjs/common";
@@ -243,6 +244,21 @@ class FakeLegacyIdentityReader {
       { name: "course.manage", description: "Manage courses", source: "role-child" as const },
       { name: "plugin.open", description: "Open plugins", source: "direct" as const }
     ];
+  }
+
+  async withRbacSnapshot<T>(work: (view: LegacyRbacSnapshot) => Promise<T>) {
+    return work({
+      policy: () => this.readRbacPolicySnapshot(),
+      permissions: id => this.listUserPermissions(id),
+      userIds: async page => (await this.listUsers(page)).map(user => user!.id),
+      subjects: async ids => {
+        const permissions = new Map(await Promise.all(ids.map(async id => [id, await this.listUserPermissions(id)] as const)));
+        return {
+          assignmentsFor: id => this.rbacAssignments.get(id) ?? [],
+          permissionsFor: id => permissions.get(id) ?? []
+        };
+      }
+    });
   }
 
   async readRbacPolicySnapshot() {
