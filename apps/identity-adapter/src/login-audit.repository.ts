@@ -1,8 +1,9 @@
-import { schemaInitializer } from "./schema-initializer.js";
+import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
-import mysql, { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
+import { schemaInitializer } from "./schema-initializer.js";
 import type { OrganizationLoginEvent, OrganizationLoginEventQuery } from "./organization-login-events.js";
 
 export interface PersistedLoginAuditEvent {
@@ -112,8 +113,31 @@ export class LoginAuditRepository implements OnModuleDestroy {
   async recordEvent(event: PersistedLoginAuditEvent): Promise<{ duplicate: boolean }> {
     const pool = this.requirePool();
     await this.ensureSchema();
+    // The event key is also the deduplication key for the increment. Do not
+    // consume it if updating the matching counter fails.
+    const connection = await pool.getConnection();
+    let reusable = true;
+    try {
+      await connection.beginTransaction();
+      const inserted = await this.insertEvent(connection, event);
+      if (inserted) await this.upsertStats(connection, event);
+      await connection.commit();
+      return { duplicate: !inserted };
+    } catch (error) {
+      try {
+        await connection.rollback();
+      } catch {
+        reusable = false;
+        connection.destroy();
+      }
+      throw error;
+    } finally {
+      if (reusable) connection.release();
+    }
+  }
 
-    const [result] = await pool.execute<ResultSetHeader>(
+  private async insertEvent(connection: PoolConnection, event: PersistedLoginAuditEvent): Promise<boolean> {
+    const [result] = await connection.execute<ResultSetHeader>(
       `INSERT IGNORE INTO auth_login_events
         (event_key, legacy_user_id, identity_user_id, username, event_type, success, occurred_at,
          ip_address, ip_address_hash, user_agent_hash, source, trace_id, metadata)
@@ -135,12 +159,7 @@ export class LoginAuditRepository implements OnModuleDestroy {
       ]
     );
 
-    const duplicate = result.affectedRows === 0;
-    if (!duplicate) {
-      await this.upsertStats(event);
-    }
-
-    return { duplicate };
+    return result.affectedRows > 0;
   }
 
   async getUserAudit(
@@ -152,41 +171,34 @@ export class LoginAuditRepository implements OnModuleDestroy {
     await this.ensureSchema();
 
     const statsKey = statsKeyFor({ legacyUserId, identityUserId: null, username: null });
-    const [statsRows] = await pool.execute<RowDataPacket[]>(
-      `SELECT legacy_user_id AS legacyUserId,
-              identity_user_id AS identityUserId,
-              username,
-              login_count AS loginCount,
-              failed_login_count AS failedLoginCount,
-              last_login_at AS lastLoginAt,
-              last_failed_login_at AS lastFailedLoginAt,
-              updated_at AS updatedAt
-         FROM user_login_stats
-        WHERE stats_key = ?
-        LIMIT 1`,
-      [statsKey]
-    );
-
     const safeLimit = Math.max(1, Math.min(limit, 100));
-    const [eventRows] = await pool.execute<RowDataPacket[]>(
-      `SELECT event_key AS eventKey,
-              event_type AS eventType,
-              success,
-              occurred_at AS occurredAt,
-              source,
-              trace_id AS traceId,
-              ip_address AS ipAddress,
-              metadata
-         FROM auth_login_events
-        WHERE legacy_user_id = ?
-        ORDER BY occurred_at DESC, id DESC
-        LIMIT ${safeLimit}`,
-      [legacyUserId]
+    // One statement sees one snapshot. Either side may exist by itself,
+    // so start from one row and join only the requested page of events.
+    const [rows] = await pool.execute<RowDataPacket[]>(
+      `SELECT s.stats_key AS statsKey, s.legacy_user_id AS legacyUserId,
+              s.identity_user_id AS identityUserId, s.username,
+              s.login_count AS loginCount, s.failed_login_count AS failedLoginCount,
+              s.last_login_at AS lastLoginAt, s.last_failed_login_at AS lastFailedLoginAt,
+              s.updated_at AS updatedAt,
+              e.event_key AS eventKey, e.event_type AS eventType, e.success,
+              e.occurred_at AS occurredAt, e.source, e.trace_id AS traceId,
+              e.ip_address AS ipAddress, e.metadata
+         FROM (SELECT 1) AS anchor
+         LEFT JOIN user_login_stats s ON s.stats_key = ?
+         LEFT JOIN (
+           SELECT id, event_key, event_type, success, occurred_at, source, trace_id, ip_address, metadata
+             FROM auth_login_events
+            WHERE legacy_user_id = ?
+            ORDER BY occurred_at DESC, id DESC
+            LIMIT ${safeLimit}
+         ) e ON TRUE
+        ORDER BY e.occurred_at DESC, e.id DESC`,
+      [statsKey, legacyUserId]
     );
 
     return {
-      stats: statsRows[0] ? normalizeStats(statsRows[0]) : null,
-      recentEvents: eventRows.map((row) => normalizeRecentEvent(row, ipExposure))
+      stats: rows[0]?.statsKey ? normalizeStats(rows[0]) : null,
+      recentEvents: rows.filter(row => row.eventKey != null).map(row => normalizeRecentEvent(row, ipExposure))
     };
   }
 
@@ -231,19 +243,23 @@ export class LoginAuditRepository implements OnModuleDestroy {
     }));
   }
 
-  private async upsertStats(event: PersistedLoginAuditEvent): Promise<void> {
-    const pool = this.requirePool();
+  private async upsertStats(connection: PoolConnection, event: PersistedLoginAuditEvent): Promise<void> {
     const statsKey = statsKeyFor(event);
     const loginIncrement = event.success ? 1 : 0;
     const failedIncrement = event.success ? 0 : 1;
     const lastLoginAt = event.success ? event.occurredAt : null;
     const lastFailedLoginAt = event.success ? null : event.occurredAt;
 
-    await pool.execute(
+    // Match the stored event with the same collation and predicate used by
+    // organization history and usage reads. Other events stay in history.
+    await connection.execute(
       `INSERT INTO user_login_stats
         (stats_key, legacy_user_id, identity_user_id, username, login_count, failed_login_count,
          last_login_at, last_failed_login_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE EXISTS (
+         SELECT 1 FROM auth_login_events WHERE event_key = ? AND event_type = 'login'
+       )
        ON DUPLICATE KEY UPDATE
          legacy_user_id = VALUES(legacy_user_id),
          identity_user_id = COALESCE(VALUES(identity_user_id), identity_user_id),
@@ -268,7 +284,8 @@ export class LoginAuditRepository implements OnModuleDestroy {
         loginIncrement,
         failedIncrement,
         lastLoginAt,
-        lastFailedLoginAt
+        lastFailedLoginAt,
+        event.eventKey
       ]
     );
   }
@@ -378,7 +395,11 @@ function statsKeyFor(input: Pick<PersistedLoginAuditEvent, "legacyUserId" | "ide
     return `identity:${input.identityUserId}`;
   }
 
-  return `username:${(input.username ?? "unknown").toLowerCase()}`;
+  const key = `username:${(input.username ?? "unknown").toLowerCase()}`;
+  // VARCHAR(255) counts characters. Keep every existing key that fits and
+  // retain the full suffix of longer names when computing their identity.
+  if ([...key].length <= 255) return key;
+  return "username-sha256:" + createHash("sha256").update(key).digest("hex");
 }
 
 function normalizeStats(row: RowDataPacket): LoginAuditStats {

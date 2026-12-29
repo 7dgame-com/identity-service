@@ -87,6 +87,14 @@ source events and per-user login stats in the identity database only. It does
 not write the legacy business database, does not bill users, does not deduct
 quota, and does not block login or content access.
 
+For new reports, the event and its counter update commit in one Identity
+transaction. A failed write leaves the event key available for resubmission.
+The login path does not retry a failed report. A caller retrying an uncertain
+result must reuse the event key. Only login events affect counters. Other
+event types remain visible in history. This change does not recalculate old
+counters. Username-only reports keep their existing key if it fits in 255
+characters. Longer normalized keys use a separate digest prefix.
+
 For a new database, use [the initialization script](deploy/mysql/init.sql).
 For an existing Identity database, run the following once with a migration
 account before enabling login audit or switching to shared writes. Replace

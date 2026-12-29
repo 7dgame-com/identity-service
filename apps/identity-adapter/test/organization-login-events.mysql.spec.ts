@@ -4,7 +4,7 @@ import { generateKeyPairSync } from "node:crypto";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import bcrypt from "bcryptjs";
-import mysql, { type Connection } from "mysql2/promise";
+import mysql, { type Connection, type RowDataPacket } from "mysql2/promise";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthController } from "../src/auth.controller.js";
@@ -135,6 +135,82 @@ describe.skipIf(!port)("organization login events with MySQL and real HTTP login
     const response = await list().expect(200);
     expect(response.body.pagination.total).toBe(1);
     expect(response.body.data.map((event: any) => event.eventKey)).toEqual(["boundary-start"]);
+  });
+
+  it("keeps refresh events in history without changing login counts or latest login times", async () => {
+    await record("refresh-1", 2, true, "2026-09-25T04:00:00Z", "refresh");
+    expect((await audit.getUserAudit(2)).stats).toBeNull();
+    await record("login-01", 2, true, "2026-09-25T01:00:00Z");
+    await record("login-02", 2, false, "2026-09-25T02:00:00Z");
+    await record("refresh-2", 2, false, "2026-09-25T05:00:00Z", "refresh");
+    await record("login-03", 2, true, "2026-09-25T00:00:00Z", "LOGIN");
+    const history = await audit.getUserAudit(2);
+    expect(history.recentEvents).toHaveLength(5);
+    expect(history.stats).toMatchObject({
+      loginCount: 2, failedLoginCount: 1,
+      lastLoginAt: "2026-09-25T01:00:00.000Z", lastFailedLoginAt: "2026-09-25T02:00:00.000Z"
+    });
+    expect((await list().expect(200)).body.pagination.total).toBe(history.stats?.loginCount);
+  });
+
+  it("reads counters and bounded, masked history independently when either side is empty", async () => {
+    expect(await audit.getUserAudit(2)).toEqual({ stats: null, recentEvents: [] });
+    await record("another-user", 3);
+    await record("only-refresh", 2, true, "2026-09-25T03:00:00Z", "refresh");
+    const eventsOnly = await audit.getUserAudit(2);
+    expect(eventsOnly.stats).toBeNull();
+    expect(eventsOnly.recentEvents.map(event => event.eventKey)).toEqual(["only-refresh"]);
+    for (let index = 0; index < 22; index++) {
+      await audit.record({ legacyUserId: 2, eventKey: "same-time-" + index,
+        occurredAt: "2026-09-25T04:00:00Z", ipAddress: "192.0.2.17" });
+    }
+    const recent = await audit.getUserAudit(2, "masked");
+    expect(recent.stats?.loginCount).toBe(22);
+    expect(recent.recentEvents.map(event => event.eventKey)).toEqual(
+      Array.from({ length: 20 }, (_, i) => "same-time-" + (21 - i)));
+    expect(recent.recentEvents.every(event => event.ipAddress === "192.0.2.*")).toBe(true);
+    await connection.query("DELETE FROM auth_login_events WHERE legacy_user_id = 2");
+    const statsOnly = await audit.getUserAudit(2);
+    expect(statsOnly.stats?.loginCount).toBe(22);
+    expect(statsOnly.recentEvents).toEqual([]);
+  });
+
+  it("keeps username-only counters distinct at and beyond the stats key boundary", async () => {
+    const base = "a".repeat(254);
+    const boundary = "b".repeat(246);
+    const names = [boundary, base + "x", base + "y", (base + "x").toUpperCase(), "İ".repeat(130)];
+    for (const [index, username] of names.entries()) {
+      await audit.record({ eventKey: "username-only-" + index, username });
+    }
+    const [rows] = await connection.query<RowDataPacket[]>(
+      "SELECT stats_key, login_count FROM user_login_stats ORDER BY login_count"
+    );
+    expect(rows.map(row => Number(row.login_count))).toEqual([1, 1, 1, 2]);
+    expect(rows.map(row => row.stats_key)).toContain("username:" + boundary);
+    expect(rows.every(row => [...row.stats_key].length <= 255)).toBe(true);
+  });
+
+  it("records a retried login exactly once after a statistics write failure", async () => {
+    await connection.query("CREATE TRIGGER fail_stats BEFORE INSERT ON user_login_stats FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test stats failure'");
+    try {
+      await expect(record("lost-stats")).rejects.toThrow("test stats failure");
+    } finally {
+      await connection.query("DROP TRIGGER fail_stats");
+    }
+    await Promise.all(Array.from({ length: 8 }, () => record("lost-stats")));
+    const history = await audit.getUserAudit(2);
+    expect(history.recentEvents.map(event => event.eventKey)).toEqual(["lost-stats"]);
+    expect(history.stats).toMatchObject({ loginCount: 1, failedLoginCount: 0 });
+  });
+
+  it("keeps token issuance available if the audit write fails", async () => {
+    await connection.query("CREATE TRIGGER reject_stats BEFORE INSERT ON user_login_stats FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'test stats failure'");
+    try {
+      await request(app.getHttpServer()).post("/v1/auth/login")
+        .send({ username: "student", password: "Test-pass-123!" }).expect(201);
+    } finally {
+      await connection.query("DROP TRIGGER reject_stats");
+    }
   });
 
   it("paginates beyond 20 events with stable ties, and deduplicates event keys", async () => {

@@ -48,8 +48,12 @@ it.each(["accounts", "access"])("uses the provisioned audit tables without schem
   try {
     await expect(repository.getUserAudit(42)).resolves.toEqual({ stats: null, recentEvents: [] });
     expect(query).not.toHaveBeenCalled();
-    expect(execute).toHaveBeenCalledTimes(2);
-    expect(execute.mock.calls.every(([sql]) => /^SELECT /.test(sql))).toBe(true);
+    expect(execute).toHaveBeenCalledOnce();
+    const [sql, params] = execute.mock.calls[0];
+    expect(sql).toMatch(/^SELECT /);
+    expect(sql).toContain("user_login_stats");
+    expect(sql).toContain("auth_login_events");
+    expect(params).toEqual(["legacy:42", 42]);
   } finally {
     await repository.onModuleDestroy();
   }
