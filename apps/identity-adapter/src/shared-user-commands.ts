@@ -12,6 +12,7 @@ import { sharedAction, type TargetAction, type OrganizationOperation } from "./s
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
 import { deleteLockedAccount, lockProfile } from "./shared-user-avatars.js";
+import { contributorConflict } from "./shared-user-contributor-policy.js";
 import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
@@ -304,7 +305,11 @@ async function modifyTarget(ctx: Context, action: TargetAction): Promise<Result>
   if (restriction === "legacy") return httpError(400, "权限不足");
   if (assigning) return assignRole(ctx, target, roles, legacy);
   if (deleting) {
-    if (!await deleteLockedAccount(conn, id)) return missing();
+    const result = await deleteLockedAccount(conn, id);
+    if (result === "blocked") {
+      return legacy ? httpError(409, contributorConflict.message) : failure(409, contributorConflict.code, contributorConflict.message);
+    }
+    if (result === "missing") return missing();
     return success(legacy ? { success: true } : { code: 0, message: "删除成功" }, [id]);
   }
   if (!legacy) return updateAccount(ctx, target, roles);

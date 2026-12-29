@@ -1,3 +1,4 @@
+import { contributorCheck } from "./shared-user-contributor-policy.js";
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { lockUser } from "./shared-user-permissions.js";
 
@@ -20,10 +21,13 @@ export async function lockProfile(conn: PoolConnection, actorId: number, fileId:
 
 // The command has locked and authorized the target account. Its files and
 // their referencing profiles both have ON DELETE CASCADE.
-export async function deleteLockedAccount(conn: PoolConnection, id: number): Promise<boolean> {
+export async function deleteLockedAccount(conn: PoolConnection, id: number): Promise<"blocked" | "deleted" | "missing"> {
+  const { sql, values } = contributorCheck(id);
+  const [links] = await conn.query<RowDataPacket[]>(sql, values);
+  if (links.length) return "blocked";
   await conn.query("UPDATE user_info p JOIN file f ON f.id=p.avatar_id SET p.avatar_id=NULL WHERE f.user_id=? AND p.user_id<>?",
     [id, id]);
   await conn.query("DELETE FROM auth_assignment WHERE user_id=?", [String(id)]);
   const [result] = await conn.query<ResultSetHeader>("DELETE FROM user WHERE id=?", [id]);
-  return result.affectedRows === 1;
+  return result.affectedRows === 1 ? "deleted" : "missing";
 }

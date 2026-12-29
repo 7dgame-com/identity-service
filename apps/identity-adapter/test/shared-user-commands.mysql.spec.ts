@@ -43,6 +43,11 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
           created_at INT DEFAULT 1, updated_at INT DEFAULT 1)`,
         "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80)," +
           "user_id INT NOT NULL, FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)",
+        ...["verse", "meta", "resource", "phototype"].map(table =>
+          "CREATE TABLE " + table + " (id INT PRIMARY KEY, author_id INT NOT NULL, updater_id INT, " +
+          "FOREIGN KEY (author_id) REFERENCES user(id) ON DELETE CASCADE, FOREIGN KEY (updater_id) REFERENCES user(id) ON DELETE CASCADE)"),
+        "CREATE TABLE snapshot (id INT PRIMARY KEY, verse_id INT NOT NULL, created_by INT, " +
+          "FOREIGN KEY (verse_id) REFERENCES verse(id) ON DELETE CASCADE, FOREIGN KEY (created_by) REFERENCES user(id) ON DELETE CASCADE)",
         `CREATE TABLE user_info (id INT PRIMARY KEY AUTO_INCREMENT,user_id INT,info JSON,avatar_id INT,
           gold INT DEFAULT 0,points INT DEFAULT 0,FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE,
           FOREIGN KEY (avatar_id) REFERENCES file(id) ON DELETE CASCADE)`,
@@ -263,6 +268,25 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
       expect(await read("SELECT id FROM user_info WHERE user_id=77771")).toHaveLength(0);
       expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='77771'")).toEqual([{ item_name: "admin" }]);
     } finally { await registration.onModuleDestroy(); }
+  });
+
+  it.each(["v1/person/delete", plugin + "delete-user"])("%s does not revoke a contributor when deletion would remove another author's work", async action => {
+    await conn.query("INSERT INTO verse(id,author_id,updater_id) VALUES(7,5,4),(8,4,4)");
+    const remove = () => command(action, 1, { id: 4 }, { id: "4" });
+    const blocked = async () => {
+      const result = await remove();
+      expect(result).toMatchObject({ status: 409, body: { code: action.startsWith(plugin) ? 4091 : 0 } });
+      expect(result.revokeUserIds).toBeUndefined();
+      expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='4'")).toHaveLength(2);
+    };
+    await blocked();
+    await conn.query("UPDATE verse SET updater_id=5 WHERE id=7");
+    await conn.query("INSERT INTO snapshot(id,verse_id,created_by) VALUES(1,7,4)");
+    await blocked();
+    await conn.query("UPDATE snapshot SET created_by=5 WHERE id=1");
+    expect(await remove()).toMatchObject({ status: 200, revokeUserIds: [4] });
+    expect(await read("SELECT id FROM verse")).toEqual([{ id: 7 }]);
+    expect(await read("SELECT id FROM snapshot")).toEqual([{ id: 1 }]);
   });
 
   it.each(["v1/person/delete", plugin + "delete-user"])("%s only clears the avatar of another account", async action => {
