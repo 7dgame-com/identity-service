@@ -7182,6 +7182,31 @@ describe("identity-adapter plugin user write legacy-proxy API", () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it("keeps a malformed delete response out of account state and replay metadata", async () => {
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_ROLLOUT_MODE = "full";
+    const repository = new FakeIamRepository();
+    const operations = new FakePluginUserWriteOperationRepository();
+    app = await createLifecycleTestApp(operations, repository);
+    const text = "<html>unexpected-private-text</html>";
+    const fetchMock = vi.fn(async () => new Response(text, { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const server = app.getHttpServer();
+    const submit = () => request(server).post("/v1/plugin-user/delete-user")
+      .set("Idempotency-Key", "delete-unconfirmed").send({ id: 24 });
+    await submit().expect(200, { message: text });
+    expect(repository.identityShadowWrites).toEqual([]);
+    const stored = await operations.findByOperationKey(operations.inputs[0]!.operationKey);
+    expect(stored).toMatchObject({
+      status: "failed", legacyStatus: "200", identityStatus: "skipped", errorCode: "LegacyResponseUnconfirmed",
+      compensationStatus: "required", metadata: { compensation: { required: true, phase: "legacy" } }
+    });
+    expect(JSON.stringify(stored)).not.toContain("unexpected-private-text");
+    await submit().expect(503);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it("keeps batch user and plugin status aligned without changing the response or replay", async () => {
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";

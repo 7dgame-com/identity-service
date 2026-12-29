@@ -8,7 +8,7 @@ import {
   ServiceUnavailableException
 } from "@nestjs/common";
 import { loadConfig } from "./config.js";
-import { legacyWriteRejected } from "./legacy-write-result.js";
+import { legacyWriteIssue } from "./legacy-write-result.js";
 import { IamRepository } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { planPluginUserIdentityShadow } from "./plugin-user-write-identity-shadow.js";
@@ -452,22 +452,12 @@ export class PluginUserWriteService {
       }
     }
 
-    const responseReplay = pluginUserWriteResponseReplayMetadata({
-      status: legacyResponse.status,
-      body: legacyResponse.body
-    });
-    if (legacyWriteRejected(legacyResponse)) {
+    const issue = legacyWriteIssue(plan.route, legacyResponse);
+    if (issue) {
       await this.operations.update({
         operationKey: plan.operationKey,
-        status: "failed",
-        legacyStatus: String(legacyResponse.status),
-        identityStatus: "skipped",
-        compensationStatus: "none",
-        errorCode: "LegacyRejected",
-        metadata: {
-          ...operationMetadata,
-          ...responseReplay
-        }
+        ...issue,
+        metadata: { ...operationMetadata, ...issue.metadata }
       });
       return {
         ...legacyResponse,
@@ -475,6 +465,7 @@ export class PluginUserWriteService {
       };
     }
 
+    const responseReplay = pluginUserWriteResponseReplayMetadata(legacyResponse);
     try {
       const identityPlan = planPluginUserIdentityShadow({
         route: plan.route,

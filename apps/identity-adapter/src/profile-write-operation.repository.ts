@@ -1,5 +1,6 @@
 import {
-  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata, writeResponseReplayMetadata
+  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata,
+  writeCompensationMetadata, writeResponseReplayMetadata
 } from "./write-operation-evidence.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
@@ -357,26 +358,7 @@ export const redactProfileWriteOperationMetadata = redactWriteOperationMetadata;
 export const redactProfileWriteEvidence = redactWriteEvidence;
 export const profileWriteResponseReplayMetadata = writeResponseReplayMetadata;
 
-export function profileWriteCompensationMetadata(input: {
-  phase: "legacy" | "identity" | "replay";
-  reason: string;
-  errorCode?: string | null;
-  legacyStatus?: string | number | null;
-  identityStatus?: string | null;
-  detail?: unknown;
-}): Record<string, unknown> {
-  return {
-    compensation: {
-      required: true,
-      phase: input.phase,
-      reason: input.reason,
-      errorCode: input.errorCode ?? null,
-      legacyStatus: input.legacyStatus ?? null,
-      identityStatus: input.identityStatus ?? null,
-      detail: redactProfileWriteEvidence(input.detail ?? {})
-    }
-  };
-}
+export const profileWriteCompensationMetadata = writeCompensationMetadata;
 
 export function profileWriteReplayResponseFromOperation(
   operation: Pick<ProfileWriteOperationRecord, "status" | "metadata">

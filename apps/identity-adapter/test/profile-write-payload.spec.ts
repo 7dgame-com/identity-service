@@ -45,6 +45,23 @@ describe("dual-write profile payloads", () => {
     }));
   });
 
+  it.each([
+    { status: 200, text: "" },
+    { status: 200, text: "<html>private-value</html>" },
+    { status: 200, text: '{"code":0,"data":' },
+    { status: 202, text: '{"success":true}' }
+  ])("does not apply an unconfirmed profile reply $status $text", async ({ status, text }) => {
+    const { submit, write, update, fetchMock } = fixture();
+    fetchMock.mockResolvedValueOnce(new Response(text, { status }));
+    const response = await submit({ nickname: "pending" });
+    expect(response.status).toBe(status);
+    expect(write).not.toHaveBeenCalled();
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({
+      status: "failed", compensationStatus: "required", identityStatus: "skipped", errorCode: "LegacyResponseUnconfirmed"
+    }));
+    expect(JSON.stringify(update.mock.calls)).not.toContain("private-value");
+  });
+
   it("distinguishes a profile HTTP rejection from an unavailable upstream", async () => {
     const { submit, write, update } = fixture(403);
     await expect(submit({ nickname: "no change" })).rejects.toMatchObject({ status: 403, response: { success: false } });

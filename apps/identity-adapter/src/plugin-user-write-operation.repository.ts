@@ -1,5 +1,6 @@
 import {
-  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata, writeResponseReplayMetadata
+  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata,
+  writeCompensationMetadata, writeResponseReplayMetadata
 } from "./write-operation-evidence.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
@@ -528,26 +529,7 @@ export const redactPluginUserWriteOperationMetadata = redactWriteOperationMetada
 export const redactPluginUserWriteEvidence = redactWriteEvidence;
 export const pluginUserWriteResponseReplayMetadata = writeResponseReplayMetadata;
 
-export function pluginUserWriteCompensationMetadata(input: {
-  phase: "legacy" | "identity" | "replay";
-  reason: string;
-  errorCode?: string | null;
-  legacyStatus?: string | number | null;
-  identityStatus?: string | null;
-  detail?: unknown;
-}): Record<string, unknown> {
-  return {
-    compensation: {
-      required: true,
-      phase: input.phase,
-      reason: input.reason,
-      errorCode: input.errorCode ?? null,
-      legacyStatus: input.legacyStatus ?? null,
-      identityStatus: input.identityStatus ?? null,
-      detail: redactPluginUserWriteEvidence(input.detail ?? {})
-    }
-  };
-}
+export const pluginUserWriteCompensationMetadata = writeCompensationMetadata;
 
 export function pluginUserWriteReplayResponseFromOperation(
   operation: Pick<PluginUserWriteOperationRecord, "status" | "metadata">

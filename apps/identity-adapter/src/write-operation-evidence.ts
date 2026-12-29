@@ -41,6 +41,27 @@ export function redactWriteOperationMetadata(value: unknown): Metadata {
   return isRecord(safe) ? safe : { value: safe };
 }
 
+export function writeCompensationMetadata(input: {
+  phase: "legacy" | "identity" | "replay";
+  reason: string;
+  errorCode?: string | null;
+  legacyStatus?: string | number | null;
+  identityStatus?: string | null;
+  detail?: unknown;
+}): Record<string, unknown> {
+  return {
+    compensation: {
+      required: true,
+      phase: input.phase,
+      reason: input.reason,
+      errorCode: input.errorCode ?? null,
+      legacyStatus: input.legacyStatus ?? null,
+      identityStatus: input.identityStatus ?? null,
+      detail: redactWriteEvidence(input.detail ?? {})
+    }
+  };
+}
+
 export function writeResponseReplayMetadata(input: Response): Metadata {
   return { responseReplay: { httpStatus: input.status, body: redact(input.body, 0, "body"), redacted: true } };
 }

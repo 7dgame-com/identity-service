@@ -4,7 +4,7 @@ import { identityAccountStatus } from "./account-status.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
-import { legacyWriteRejected } from "./legacy-write-result.js";
+import { legacyWriteIssue } from "./legacy-write-result.js";
 import { IamRepository } from "./iam.repository.js";
 import { JwtIssuerService, VerifiedAccessToken } from "./jwt-issuer.service.js";
 import { LegacyIdentityReader, type LegacyProfile } from "./legacy-identity.reader.js";
@@ -573,15 +573,12 @@ export class ProfileWriteService {
       throw error;
     }
 
-    if (legacyWriteRejected(legacyResponse)) {
+    const issue = legacyWriteIssue("update-profile", legacyResponse);
+    if (issue) {
       await this.operations.update({
         operationKey: plan.operationKey,
-        status: "failed",
-        legacyStatus: String(legacyResponse.status),
-        identityStatus: "skipped",
-        compensationStatus: "none",
-        errorCode: "LegacyRejected",
-        metadata: { phase: "legacy", route: "update-profile" }
+        ...issue,
+        metadata: { phase: "legacy", route: "update-profile", ...issue.metadata }
       });
       return profileResponse(legacyResponse);
     }

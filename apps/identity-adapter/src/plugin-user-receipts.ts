@@ -49,6 +49,13 @@ function records(body: Fields): unknown {
   return body.users ?? body.items ?? body.list ?? body.results;
 }
 
+// Some historical replies only have data, without code or success.
+export function hasUserReceipt(reply: unknown, batch: boolean): boolean {
+  const envelope = fields(reply);
+  const data = fields(envelope.data);
+  return batch ? Array.isArray(records(data) ?? records(envelope)) : !!userId(data);
+}
+
 function matchBatch(body: Fields, data: Fields, envelope: Fields): Match {
   const users = Array.isArray(body.users) ? body.users.map(fields) : [];
   const replies = records(data) ?? records(envelope);
