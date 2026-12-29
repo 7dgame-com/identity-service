@@ -172,6 +172,19 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(typeof stored.info === "string" ? JSON.parse(stored.info) : stored.info).toEqual(info);
   });
 
+  it("rejects invalid JSON storage values before changing any profile fields", async () => {
+    const before = await read("SELECT nickname,updated_at FROM user WHERE id=4");
+    const profiles = await read("SELECT * FROM user_info WHERE user_id=4");
+    let nested: unknown = "ok";
+    for (let depth = 0; depth < 101; depth++) nested = [nested];
+    for (const info of [{ x: "\uD800" }, [{ ["\uDFFF"]: 1 }], { ["x".repeat(65536)]: 2 }, nested, {"n": Infinity}, '{"n":1e400}']) {
+      const response = await command("v1/user/update", 4, { info, nickname: "pending" });
+      expect(response).toMatchObject({ status: 400, body: { message: "用户资料无效" } });
+    }
+    expect(await read("SELECT nickname,updated_at FROM user WHERE id=4")).toEqual(before);
+    expect(await read("SELECT * FROM user_info WHERE user_id=4")).toEqual(profiles);
+  });
+
   it("checks nickname storage after authorization, before changing account and profile fields", async () => {
     const invalid = "🚲".repeat(256);
     expect(await command(plugin + "update-user", 4, { id: 5, nickname: invalid })).toMatchObject({ status: 403 });
