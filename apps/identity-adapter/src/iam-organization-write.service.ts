@@ -11,6 +11,7 @@ import {
   UnauthorizedException
 } from "@nestjs/common";
 import { loadConfig } from "./config.js";
+import { legacyAccountStatus } from "./account-status.js";
 import { currentBuildRevision, normalizeBuildRevision } from "./build-revision.js";
 import {
   IamOrganizationWriteEvidence,
@@ -2065,7 +2066,7 @@ function identityNativeOrganizationResponse(
         id: target.legacyUserId,
         username: target.username,
         email: target.email,
-        status: target.status === "active" ? 10 : 0,
+        status: legacyAccountStatus(target.status),
         nickname: typeof metadata.legacyNickname === "string" ? metadata.legacyNickname : null,
         created_at: finiteNumber(metadata.legacyCreatedAt),
         updated_at: finiteNumber(metadata.legacyUpdatedAt),

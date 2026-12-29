@@ -515,7 +515,7 @@ export class PluginUserWriteService {
       for (const write of identityPlan.writes) {
         await this.iamRepository.upsertIdentityUserShadow(write, {
           plugin: {
-            status: write.status === "inactive" ? "inactive" : "active",
+            status: write.status,
             metadata: { source: "plugin-user-dual-write", route: plan.route }
           }
         });

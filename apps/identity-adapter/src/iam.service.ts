@@ -9,6 +9,7 @@ import {
   UnauthorizedException
 } from "@nestjs/common";
 import { z } from "zod";
+import { identityAccountStatus } from "./account-status.js";
 import { loadConfig } from "./config.js";
 import { decideIamAuthorization, decideIamAuthzRead, iamAuthzReadiness } from "./iam-authz-read-control.js";
 import { IamReconciliationItemInput, IamReconciliationRunRow, IamRepository } from "./iam.repository.js";
@@ -245,7 +246,7 @@ export class IamService implements OnApplicationBootstrap {
       keycloakSubject: identity?.keycloakSubject ?? null,
       username: legacyUser.username,
       email: legacyUser.email,
-      status: normalizeLegacyStatus(legacyUser.status),
+      status: identityAccountStatus(legacyUser.status),
       profile: {
         nickname: legacyUser.nickname,
         emailVerifiedAt: legacyUser.emailVerifiedAt,
@@ -949,7 +950,7 @@ export class IamService implements OnApplicationBootstrap {
         legacyUserId: user.id,
         username: user.username,
         email: user.email,
-        status: normalizeLegacyStatus(user.status),
+        status: identityAccountStatus(user.status),
         metadata: sanitizeMetadata({
           source: "iam-reconciliation",
           legacyNickname: user.nickname,
@@ -1081,7 +1082,7 @@ export class IamService implements OnApplicationBootstrap {
         })
       );
     }
-    const legacyStatus = normalizeLegacyStatus(legacyUser.status);
+    const legacyStatus = identityAccountStatus(legacyUser.status);
     if (identity.status !== legacyStatus) {
       items.push(
         this.item(runKey, "user", "p1", legacyUser, identity.id, "status", legacyStatus, identity.status, {
@@ -1238,10 +1239,6 @@ function safeIamAuthzReadErrorCode(error: unknown): string {
   }
 
   return "IDENTITY_AUTHZ_READ_FAILED";
-}
-
-function normalizeLegacyStatus(status: number): "active" | "inactive" {
-  return status === 10 ? "active" : "inactive";
 }
 
 function derivedLegacySubject(identityUserId: string, legacyUserId: number) {

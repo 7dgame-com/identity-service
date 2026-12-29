@@ -1,4 +1,5 @@
 import { parseProfileReconciliationInput, type ProfileReconciliationInput } from "./profile-reconciliation-input.js";
+import { identityAccountStatus } from "./account-status.js";
 import { createHash, randomUUID } from "node:crypto";
 import { HttpException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from "@nestjs/common";
 import { loadConfig } from "./config.js";
@@ -272,7 +273,7 @@ export class ProfileWriteService {
         legacyUserId: user.id,
         identityUserId,
         username: user.username,
-        status: identityStatusFromLegacyUser(user),
+        status: identityAccountStatus(user.status),
         reason: !identity ? "missing-identity-user" : !profile ? "missing-profile-shadow" : needsWrite ? "profile-shadow-diff" : "already-aligned",
         needsWrite,
         metadata
@@ -883,10 +884,6 @@ function profileShadowMetadataFromLegacyUser(
       info: normalizeEmptyObject(user.userInfo)
     }
   };
-}
-
-function identityStatusFromLegacyUser(user: LegacyProfile): string {
-  return user.status === 10 ? "active" : "inactive";
 }
 
 function countProfileBackfillReasons(plans: ProfileBackfillPlan[]): Record<ProfileBackfillPlan["reason"], number> {

@@ -7093,6 +7093,31 @@ describe("identity-adapter plugin user write legacy-proxy API", () => {
     expect(JSON.stringify(operation)).not.toContain(accessToken);
   });
 
+  it("keeps batch user and plugin status aligned without changing the response or replay", async () => {
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
+    process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_ROLLOUT_MODE = "full";
+    const repository = new FakeIamRepository();
+    app = await createLifecycleTestApp(new FakePluginUserWriteOperationRepository(), repository);
+    const body = { users: [{ username: "one", status: "0" }, { username: "two", status: "10" }] };
+    const response = { code: 0, data: { results: [
+      { id: 90, index: 0, success: true, username: "one" },
+      { id: 91, index: 1, success: true, username: "two" }
+    ] } };
+    const fetchMock = vi.fn(async () => Response.json(response));
+    vi.stubGlobal("fetch", fetchMock);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await request(app.getHttpServer()).post("/v1/plugin-user/batch-create-users")
+        .set("Idempotency-Key", "status-projection-batch").send(body).expect(200, response);
+    }
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(repository.identityShadowWrites.map(write => write.status)).toEqual(["inactive", "active"]);
+    for (const [id, status] of [[90, "inactive"], [91, "active"]] as const) {
+      const maps = await repository.listSubjectMaps(`legacy:${id}`);
+      expect(maps.find(subject => subject.subjectType === "plugin_user")?.status).toBe(status);
+    }
+  });
+
   it("does not blank identity shadow user fields or list tombstones after dual-write delete", async () => {
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_MODE = "dual-write";
     process.env.IDENTITY_IAM_PLUGIN_USER_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";

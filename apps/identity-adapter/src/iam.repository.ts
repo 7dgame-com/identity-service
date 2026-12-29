@@ -1,4 +1,5 @@
 import { emptyShadowSnapshot, readShadowPages, type ShadowScope } from "./iam-shadow-snapshot.js";
+import { identityAccountStatus } from "./account-status.js";
 import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
@@ -274,10 +275,9 @@ export class IamRepository implements OnModuleDestroy {
       params.push(pattern, pattern);
     }
 
-    const status = identityStatusForLegacyStatus(input.status);
-    if (status) {
+    if (input.status !== undefined) {
       where.push("status = ?");
-      params.push(status);
+      params.push(identityAccountStatus(input.status));
     } else {
       where.push("status = 'active'");
     }
@@ -1069,14 +1069,6 @@ function normalizeOrganizationShadow(row: RowDataPacket): IdentityOrganizationSh
     observedAt: dateToIso(row.observedAt),
     metadata: parseJsonMaybe(row.metadata)
   };
-}
-
-function identityStatusForLegacyStatus(status: number | undefined): string | null {
-  if (status === undefined) {
-    return null;
-  }
-
-  return status === 10 ? "active" : "inactive";
 }
 
 function normalizeReconciliationRun(row: RowDataPacket): IamReconciliationRunRow {

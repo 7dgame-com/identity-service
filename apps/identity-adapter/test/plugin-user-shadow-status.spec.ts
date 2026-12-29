@@ -1,0 +1,40 @@
+import { describe, expect, it } from "vitest";
+import { planPluginUserIdentityShadow } from "../src/plugin-user-write-identity-shadow.js";
+
+describe("plugin account status projection", () => {
+  it("uses the main API defaults and numeric conversion when batch receipts omit status", () => {
+    const statuses = [10, "10", 0, "0", 9, "9", null, undefined, " 10 ", " 0 ", 1, -1, "active", ""];
+    const users = statuses.map((status, index) => ({ username: "user" + index, status }));
+    const results = users.map((user, index) => ({ index, success: true, id: 100 + index, username: user.username }));
+    const plan = planPluginUserIdentityShadow({
+      route: "batch-create-users", requestBody: { users }, legacyStatus: 200,
+      legacyBody: { code: 0, data: { results: results.reverse() } }
+    });
+    expect(plan.writes.map(write => write.status)).toEqual([
+      "active", "active", "inactive", "inactive", "inactive", "inactive", "active",
+      "active", "active", "inactive", "inactive", "inactive", "inactive", "inactive"
+    ].reverse());
+    expect(plan.writes.find(write => write.legacyUserId === 101)?.metadata.evidence).toMatchObject({ status: "10" });
+  });
+
+  it.each([
+    [10, "active"], ["10", "active"], ["active", "active"], ["inactive", "inactive"],
+    ["0", "inactive"], [0, "inactive"], [9, "inactive"], ["9", "inactive"]
+  ] as const)("prefers the successful reply status %s over the submitted value", (status, expected) => {
+    const requestBody = { id: 15, status: expected === "active" ? 0 : 10 };
+    const { writes } = planPluginUserIdentityShadow({
+      route: "update-user", requestBody, legacyStatus: 200, legacyBody: { data: { id: 15, status } }
+    });
+    expect(writes[0]).toMatchObject({ status: expected, legacyUserId: 15 });
+  });
+
+  it("keeps deletion inactive and ignores rejected batch rows", () => {
+    expect(planPluginUserIdentityShadow({
+      route: "delete-user", requestBody: { id: 15 }, legacyStatus: 200, legacyBody: { data: { status: "10" } }
+    }).writes[0].status).toBe("inactive");
+    expect(planPluginUserIdentityShadow({
+      route: "batch-create-users", requestBody: { users: [{ status: "10" }] }, legacyStatus: 200,
+      legacyBody: { data: { results: [{ index: 0, success: false, id: 101 }] } }
+    }).writes).toEqual([]);
+  });
+});

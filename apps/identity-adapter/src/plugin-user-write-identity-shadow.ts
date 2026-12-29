@@ -1,4 +1,5 @@
-import { IdentityUserShadowInput } from "./iam.repository.js";
+import { identityAccountStatus, type IdentityAccountStatus } from "./account-status.js";
+import type { IdentityUserShadowInput } from "./iam.repository.js";
 import { PluginUserWriteRoute, redactPluginUserWriteEvidence } from "./plugin-user-write-operation.repository.js";
 
 export interface PluginUserWriteIdentityShadowInput {
@@ -8,8 +9,11 @@ export interface PluginUserWriteIdentityShadowInput {
   legacyBody: unknown;
 }
 
+type PluginAccountWrite = IdentityUserShadowInput & { status: IdentityAccountStatus };
+type UserRecord = { fields: Record<string, unknown>; status: IdentityAccountStatus };
+
 export interface PluginUserWriteIdentityShadowPlan {
-  writes: IdentityUserShadowInput[];
+  writes: PluginAccountWrite[];
   skippedReason?: string;
 }
 
@@ -18,13 +22,15 @@ export function planPluginUserIdentityShadow(input: PluginUserWriteIdentityShado
     return { writes: [], skippedReason: "role-permission-owner-retained" };
   }
 
+  const request = recordValue(input.requestBody);
+  const response = recordValue(input.legacyBody);
   const records =
     input.route === "batch-create-users"
-      ? batchCreateRecords(recordValue(input.requestBody), recordValue(input.legacyBody))
-      : [singleUserRecord(input.route, recordValue(input.requestBody), recordValue(input.legacyBody))];
+      ? batchCreateRecords(request, response)
+      : [userRecord(input.route, request, recordValue(response.data))];
   const writes = records
     .map((record) => identityShadowInputFromRecord(input.route, input.legacyStatus, record))
-    .filter((record): record is IdentityUserShadowInput => record !== null);
+    .filter((record): record is PluginAccountWrite => record !== null);
 
   return {
     writes,
@@ -35,8 +41,8 @@ export function planPluginUserIdentityShadow(input: PluginUserWriteIdentityShado
 function identityShadowInputFromRecord(
   route: PluginUserWriteRoute,
   legacyStatus: number,
-  record: Record<string, unknown>
-): IdentityUserShadowInput | null {
+  { fields: record, status }: UserRecord
+): PluginAccountWrite | null {
   const legacyUserId = numericField(record, ["id", "user_id", "userId", "legacy_user_id", "legacyUserId"]);
   if (!legacyUserId) {
     return null;
@@ -47,7 +53,7 @@ function identityShadowInputFromRecord(
     legacyUserId,
     username: stringField(record, ["username", "name", "account"]),
     email: stringField(record, ["email"]),
-    status: statusForRoute(route, record),
+    status,
     metadata: {
       source: "plugin-user-dual-write",
       route,
@@ -57,23 +63,17 @@ function identityShadowInputFromRecord(
   };
 }
 
-function singleUserRecord(
+function userRecord(
   route: PluginUserWriteRoute,
   requestBody: Record<string, unknown>,
-  legacyBody: Record<string, unknown>
-): Record<string, unknown> {
-  const legacyData = recordValue(legacyBody.data);
-  if (Object.keys(legacyData).length > 0) {
-    return { ...requestBody, ...legacyData };
-  }
-
-  return {
-    ...requestBody,
-    status: route === "delete-user" ? "inactive" : requestBody.status
-  };
+  legacyData: Record<string, unknown>
+): UserRecord {
+  const fields = { ...requestBody, ...legacyData };
+  if (route === "delete-user" && !Object.keys(legacyData).length) fields.status = "inactive";
+  return { fields, status: statusForRoute(route, requestBody.status, legacyData.status) };
 }
 
-function batchCreateRecords(requestBody: Record<string, unknown>, legacyBody: Record<string, unknown>): Record<string, unknown>[] {
+function batchCreateRecords(requestBody: Record<string, unknown>, legacyBody: Record<string, unknown>): UserRecord[] {
   const requestUsers = arrayValue(requestBody.users).map(recordValue);
   const legacyData = recordValue(legacyBody.data);
   const legacyUsers = arrayValue(
@@ -87,37 +87,33 @@ function batchCreateRecords(requestBody: Record<string, unknown>, legacyBody: Re
       legacyBody.results
   ).map(recordValue);
   const maxLength = Math.max(requestUsers.length, legacyUsers.length);
-  const records: Record<string, unknown>[] = [];
+  const records: UserRecord[] = [];
   for (let index = 0; index < maxLength; index += 1) {
     const legacyRecord = legacyUsers[index] ?? {};
     if (legacyRecord.success === false) {
       continue;
     }
     const requestIndex = integerField(legacyRecord, ["index"]);
-    records.push({
-      ...(requestUsers[requestIndex ?? index] ?? requestUsers[index] ?? {}),
-      ...legacyRecord
-    });
+    records.push(userRecord("batch-create-users", requestUsers[requestIndex ?? index] ?? requestUsers[index] ?? {}, legacyRecord));
   }
 
   return records;
 }
 
-function statusForRoute(route: PluginUserWriteRoute, record: Record<string, unknown>): string {
-  if (route === "delete-user") {
-    return "inactive";
+function statusForRoute(route: PluginUserWriteRoute, submitted: unknown, returned: unknown): IdentityAccountStatus {
+  if (route === "delete-user") return "inactive";
+  if (returned !== undefined) {
+    if (typeof returned === "number") return identityAccountStatus(returned);
+    const text = typeof returned === "string" ? returned.trim() : "";
+    if (text === "active") return "active";
+    return identityAccountStatus(/^\d+$/.test(text) ? Number(text) : 0);
   }
 
-  const status = record.status;
-  if (typeof status === "string" && status.trim() !== "") {
-    return status.trim();
-  }
-
-  if (Number(status) === 0) {
-    return "inactive";
-  }
-
-  return "active";
+  // Batch receipts contain just index, username, success and id. Match the
+  // main API's integer conversion and creation default for the submitted row.
+  if (submitted === undefined || (submitted === null && route !== "update-user")) return "active";
+  const numeric = typeof submitted === "string" || typeof submitted === "number" ? Number.parseInt(String(submitted), 10) : 0;
+  return identityAccountStatus(numeric);
 }
 
 function identityUserIdForLegacy(legacyUserId: number): string {

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Injectable, Logger, ServiceUnavailableException } from "@nestjs/common";
+import { legacyAccountStatus } from "./account-status.js";
 import { loadConfig } from "./config.js";
 import { identityNativeRoleWriteTargetDecision } from "./iam-role-write-target-control.js";
 import { IamOrganizationWriteRepository } from "./iam-organization-write.repository.js";
@@ -224,7 +225,7 @@ export class PluginUserPrimaryReadService {
       id: legacyUserId,
       username: identity.username,
       email: identity.email,
-      status: legacyStatus(identity.status),
+      status: legacyAccountStatus(identity.status),
       nickname: stringOrNull(metadata.legacyNickname),
       emailVerifiedAt: numberOrNull(metadata.legacyEmailVerifiedAt),
       createdAt: numberOrNull(metadata.legacyCreatedAt) ?? secondsFromIso(identity.createdAt),
@@ -595,10 +596,6 @@ function toLegacyOrganization(organization: IdentityOrganizationShadowRow): Lega
     createdAt: numberOrNull(metadata.legacyCreatedAt),
     updatedAt: numberOrNull(metadata.legacyUpdatedAt)
   };
-}
-
-function legacyStatus(status: string): number {
-  return status === "active" ? 10 : 0;
 }
 
 function secondsFromIso(value: string | null): number | null {
