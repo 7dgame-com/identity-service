@@ -20,13 +20,15 @@ export function managedUserPage(input: ManagedUserListInput, total: number) {
   return { page, pageSize, total, totalPages: Math.ceil(total / pageSize) };
 }
 
-// Match the text IDs and role type used by legacyUserBatch. Numeric
-// comparison would merge unrelated legacy IDs such as '01' and '1'.
-// Convert only the numeric side so MySQL can look up the indexed text ID.
+// Shared by ranking and organization snapshots. The ID is numeric on user
+// and indexed text on auth_assignment. ASCII preserves distinct text IDs
+// ('01' and '1') without relying on the connection's default collation.
+export const legacyRoleUserMatch = "aa.user_id = CAST(u.id AS CHAR CHARACTER SET ascii)";
+
 const legacyRoleRank = `COALESCE((SELECT MAX(CASE aa.item_name
   WHEN 'root' THEN 4 WHEN 'admin' THEN 3 WHEN 'manager' THEN 2 WHEN 'user' THEN 1 ELSE 0 END)
   FROM auth_assignment aa JOIN auth_item ai ON ai.name = aa.item_name AND ai.type = 1
-  WHERE aa.user_id = CAST(u.id AS CHAR CHARACTER SET ascii)), 0)`;
+  WHERE ${legacyRoleUserMatch}), 0)`;
 
 // Use the public user ID as the final key on both sources. Legacy reads
 // calculate role rank, while the native table keeps its historical mappings.

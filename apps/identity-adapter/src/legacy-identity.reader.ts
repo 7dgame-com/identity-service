@@ -1,5 +1,5 @@
 import { legacyUserBatch } from "./legacy-user-batch.js";
-import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
+import { legacyRoleUserMatch, managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
@@ -362,7 +362,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       const [roleRows] = await connection.query<RowDataPacket[]>(
         `SELECT u.id AS legacyUserId, aa.item_name AS role
            FROM user u
-           JOIN auth_assignment aa ON aa.user_id = CAST(u.id AS CHAR)
+           JOIN auth_assignment aa ON ${legacyRoleUserMatch}
            JOIN auth_item ai ON ai.name = aa.item_name AND ai.type = 1
           ORDER BY u.id ASC, CAST(aa.item_name AS BINARY) ASC
           LIMIT 100001`

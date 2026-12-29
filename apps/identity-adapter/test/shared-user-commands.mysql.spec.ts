@@ -46,7 +46,8 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         "CREATE TABLE auth_item(name VARCHAR(100) PRIMARY KEY,type INT,rule_name VARCHAR(100))",
         "CREATE TABLE auth_rule(name VARCHAR(100) PRIMARY KEY,data BLOB)",
         "CREATE TABLE auth_item_child(parent VARCHAR(100),child VARCHAR(100),PRIMARY KEY(parent,child))",
-        "CREATE TABLE auth_assignment(item_name VARCHAR(100),user_id VARCHAR(64),created_at INT, PRIMARY KEY (item_name,user_id))",
+        // Exercise a text ID collation different from mysql2's connection default.
+        "CREATE TABLE auth_assignment(item_name VARCHAR(100),user_id VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,created_at INT, PRIMARY KEY (item_name,user_id))",
         "CREATE TABLE organization(id INT PRIMARY KEY AUTO_INCREMENT, title VARCHAR(255), name VARCHAR(64) UNIQUE, created_at INT,updated_at INT)",
         `CREATE TABLE user_organization(user_id INT,organization_id INT,PRIMARY KEY(user_id,organization_id),
           FOREIGN KEY(user_id) REFERENCES user(id) ON DELETE CASCADE,FOREIGN KEY(organization_id) REFERENCES organization(id))`,
@@ -106,6 +107,17 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await ids()).toEqual([1, 2, 3, 6, 5, 4]);
     await conn.query("UPDATE auth_item SET type=2 WHERE name='manager'");
     expect(await ids()).toEqual([1, 2, 6, 5, 4, 3]);
+  });
+
+  it("reads organization candidates across collations using the same role membership as the user list", async () => {
+    const reader = new LegacyIdentityReader();
+    try {
+      const { users } = await reader.readOrganizationCandidateSourceSnapshot();
+      expect(users.map(({ id, roles, organizations }) => [id, roles, organizations.map(org => org.id)])).toEqual([
+        [1, ["root"], []], [2, ["admin"], []], [3, ["manager"], [1]],
+        [4, ["user"], [1]], [5, ["user"], [2]], [6, ["user"], [1]]
+      ]);
+    } finally { await reader.onModuleDestroy(); }
   });
 
   it("A01 updates only the caller, preserves balances and creates no duplicate profile", async () => {
