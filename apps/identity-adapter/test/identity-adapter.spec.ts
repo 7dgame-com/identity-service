@@ -768,6 +768,22 @@ class FakeIamRepository {
     return this.identityUsers.get(legacyUserId) ?? null;
   }
 
+  async readManagedUserDetail(id: number) {
+    const identity = await this.getIdentityUserByLegacyId(id);
+    if (!identity) return null;
+    return {
+      identity,
+      roles: (await this.listRoleAssignmentsShadow(id)).map(row => row.roleName),
+      organizations: await this.listOrganizationMembershipsShadow(id)
+    };
+  }
+
+  async readManagedUserPage(input: Parameters<FakeIamRepository["listManagedUsers"]>[0]) {
+    const result = await this.listManagedUsers(input);
+    const users = await Promise.all(result.users.map(row => this.readManagedUserDetail(row.legacyUserId)));
+    return { ...result, users };
+  }
+
   async readShadowSnapshot(ids: number[]) {
     const roles = new Map<number, string[]>();
     const organizations = new Map<number, string[]>();

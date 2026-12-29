@@ -5,7 +5,8 @@ import { loadConfig } from "./config.js";
 import { identityNativeRoleWriteTargetDecision } from "./iam-role-write-target-control.js";
 import { IamOrganizationWriteRepository } from "./iam-organization-write.repository.js";
 import { identityNativeOrganizationWriteTargetDecision } from "./iam-organization-write-target-control.js";
-import { IdentityOrganizationShadowRow, IdentityUserRow, IamRepository } from "./iam.repository.js";
+import { IamRepository } from "./iam.repository.js";
+import type { ManagedIdentityAccount } from "./managed-identity-snapshot.js";
 import { VerifiedAccessToken } from "./jwt-issuer.service.js";
 import {
   LegacyIdentityReader,
@@ -184,16 +185,12 @@ export class PluginUserPrimaryReadService {
   }
 
   private async identityUserById(id: number): Promise<LegacyUserReadModel | null> {
-    const identity = await this.repository.getIdentityUserByLegacyId(id);
-    if (!identity || identity.legacyUserId === null) {
-      return null;
-    }
-
-    return this.toManagedUser(identity);
+    const account = await this.repository.readManagedUserDetail(id);
+    return account ? this.toManagedUser(account) : null;
   }
 
   private async identityUserList(input: LegacyManagedUserListInput): Promise<LegacyManagedUserListResult> {
-    const result = await this.repository.listManagedUsers(input);
+    const result = await this.repository.readManagedUserPage(input);
     const users = await Promise.all(result.users.map((user) => this.toManagedUser(user)));
 
     return {
@@ -205,20 +202,18 @@ export class PluginUserPrimaryReadService {
     };
   }
 
-  private async toManagedUser(identity: IdentityUserRow): Promise<LegacyUserReadModel> {
+  private async toManagedUser(account: ManagedIdentityAccount): Promise<LegacyUserReadModel> {
+    const { identity } = account;
     const legacyUserId = identity.legacyUserId;
     if (legacyUserId === null) {
       throw new Error("identity_user_missing_legacy_user_id");
     }
 
     const metadata = recordMetadata(identity.metadata);
-    const [roleNames, shadowOrganizations] = await Promise.all([
-      this.managedRoleNames(legacyUserId),
-      this.repository.listOrganizationMembershipsShadow(legacyUserId)
-    ]);
+    const roleNames = await this.managedRoleNames(legacyUserId, account.roles, "shadow");
     const organizations = await this.authoritativeOrganizations(
       legacyUserId,
-      shadowOrganizations.map(toLegacyOrganization)
+      account.organizations.map(toLegacyOrganization)
     );
 
     return {
@@ -239,7 +234,7 @@ export class PluginUserPrimaryReadService {
 
   private async withAuthoritativeRoles(user: LegacyUserReadModel | null): Promise<LegacyUserReadModel | null> {
     if (!user) return null;
-    const roles = await this.managedRoleNames(user.id, user.roles);
+    const roles = await this.managedRoleNames(user.id, user.roles, "legacy");
     return {
       ...user,
       roles,
@@ -283,9 +278,8 @@ export class PluginUserPrimaryReadService {
     };
   }
 
-  private async managedRoleNames(legacyUserId: number, observedRoleNames?: string[]): Promise<string[]> {
+  private async managedRoleNames(legacyUserId: number, currentRoleNames: string[], source: "legacy" | "shadow"): Promise<string[]> {
     const roleWrite = this.config.iam;
-    const currentRoleNames = observedRoleNames ?? (await this.repository.listRoleAssignmentsShadow(legacyUserId)).map((role) => role.roleName);
     if (currentRoleNames.includes("root")) {
       return currentRoleNames;
     }
@@ -311,7 +305,7 @@ export class PluginUserPrimaryReadService {
       .map((assignment) => assignment.itemName);
     if (roles.length === 0) {
       // Candidate import intentionally stores no rows for a Legacy subject with no assignments.
-      if (observedRoleNames !== undefined && observedRoleNames.length === 0) {
+      if (source === "legacy" && currentRoleNames.length === 0) {
         return [];
       }
       throw new Error("identity_native_role_read_assignment_missing");
@@ -587,7 +581,7 @@ function isProtectedOrganizationReadSubject(user: LegacyUserReadModel, roles: st
     || roles.some((role) => role.trim().toLowerCase() === "root");
 }
 
-function toLegacyOrganization(organization: IdentityOrganizationShadowRow): LegacyOrganization {
+function toLegacyOrganization(organization: ManagedIdentityAccount["organizations"][number]): LegacyOrganization {
   const metadata = recordMetadata(organization.metadata);
   return {
     id: organization.organizationId,

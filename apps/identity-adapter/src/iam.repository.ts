@@ -1,5 +1,6 @@
 import { emptyShadowSnapshot, readShadowPages, type ShadowScope } from "./iam-shadow-snapshot.js";
 import { identityAccountStatus } from "./account-status.js";
+import { attachManagedMemberships, type ManagedIdentityAccount } from "./managed-identity-snapshot.js";
 import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
@@ -230,8 +231,32 @@ export class IamRepository implements OnModuleDestroy {
       { mode: "snapshot" });
   }
 
+  async readManagedUserDetail(legacyUserId: number): Promise<ManagedIdentityAccount | null> {
+    return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
+      const user = await this.findIdentityUser(legacyUserId, connection);
+      if (!user || user.legacyUserId === null) return null;
+      const [account] = await this.managedMemberships([user], connection);
+      return account;
+    }, { mode: "snapshot" });
+  }
+
+  async readManagedUserPage(input: IdentityManagedUserListInput) {
+    return withMysqlTransaction(await this.requirePool().getConnection(), async connection => {
+      const page = await this.findManagedUsers(input, connection);
+      return { ...page, users: await this.managedMemberships(page.users, connection) };
+    }, { mode: "snapshot" });
+  }
+
+  private managedMemberships(users: IdentityUserRow[], connection: PoolConnection) {
+    return attachManagedMemberships(users, (sql, params) => this.query(sql, params, connection), parseJsonMaybe);
+  }
+
   async getIdentityUserByLegacyId(legacyUserId: number): Promise<IdentityUserRow | null> {
-    if (!(await this.tableExists("identity_users"))) {
+    return this.findIdentityUser(legacyUserId, this.pool);
+  }
+
+  private async findIdentityUser(legacyUserId: number, connection: PoolConnection | Pool | null): Promise<IdentityUserRow | null> {
+    if (!(await this.tableExists("identity_users", connection))) {
       return null;
     }
 
@@ -249,14 +274,20 @@ export class IamRepository implements OnModuleDestroy {
          FROM identity_users
         WHERE legacy_user_id = ?
         LIMIT 1`,
-      [legacyUserId]
+      [legacyUserId], connection
     );
 
     return rows.length > 0 ? normalizeIdentityUser(rows[0]) : null;
   }
 
   async listManagedUsers(input: IdentityManagedUserListInput): Promise<IdentityManagedUserListResult> {
-    if (!(await this.tableExists("identity_users"))) {
+    return this.findManagedUsers(input, this.pool);
+  }
+
+  private async findManagedUsers(
+    input: IdentityManagedUserListInput, connection: PoolConnection | Pool | null
+  ): Promise<IdentityManagedUserListResult> {
+    if (!(await this.tableExists("identity_users", connection))) {
       return {
         users: [],
         page: input.page,
@@ -287,7 +318,7 @@ export class IamRepository implements OnModuleDestroy {
       `SELECT COUNT(*) AS total
          FROM identity_users
         ${whereSql}`,
-      params
+      params, connection
     );
     const total = Number(totalRows[0]?.total ?? 0);
     const pagination = managedUserPage(input, total);
@@ -310,7 +341,7 @@ export class IamRepository implements OnModuleDestroy {
         ${whereSql}
         ORDER BY ${managedUserOrder(input, "identity")}
         LIMIT ${pageSize} OFFSET ${offset}`,
-      params
+      params, connection
     );
 
     return {
@@ -997,12 +1028,12 @@ export class IamRepository implements OnModuleDestroy {
     });
   }
 
-  private async tableExists(tableName: string): Promise<boolean> {
-    if (!this.pool) {
+  private async tableExists(tableName: string, connection: PoolConnection | Pool | null = this.pool): Promise<boolean> {
+    if (!connection) {
       return false;
     }
 
-    const rows = await this.query<RowDataPacket[]>("SHOW TABLES LIKE ?", [tableName]);
+    const rows = await this.query<RowDataPacket[]>("SHOW TABLES LIKE ?", [tableName], connection);
     return rows.length > 0;
   }
 

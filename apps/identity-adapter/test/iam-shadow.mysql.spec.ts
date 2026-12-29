@@ -35,6 +35,22 @@ function user(id: number, username = "original") {
 const org = (organizationId: number) => ({ organizationId, organizationRole: "member", metadata: {} });
 
 describe.skipIf(process.env.IDENTITY_TEST_MYSQL !== "1")("Identity shadow transactions", () => {
+  it("keeps the same ordered memberships on management pages and details", () => withSubject(async (repo, id) => {
+    const username = "managed-" + randomUUID();
+    await repo.upsertIdentityUserShadow(user(id, username), { roles: ["expired"], organizations: [org(7)] });
+    const school = { ...org(4), metadata: { legacyName: "school", legacyTitle: "School" } };
+    await repo.upsertIdentityUserShadow(user(id, username), { roles: ["user", "manager"], organizations: [school, org(2)] });
+    const page = await repo.readManagedUserPage({ page: 1, pageSize: 20, search: username });
+    expect(page).toMatchObject({ total: 1, users: [{
+      identity: { username, legacyUserId: id }, roles: ["manager", "user"],
+      organizations: [{ organizationId: 2 }, { organizationId: 4, metadata: school.metadata }]
+    }] });
+    expect(await repo.readManagedUserDetail(id)).toEqual(page.users[0]);
+    await repo.upsertIdentityUserShadow({ ...user(id, username), status: "inactive" });
+    expect((await repo.readManagedUserPage({ page: 1, pageSize: 20, search: username })).total).toBe(0);
+    expect((await repo.readManagedUserPage({ page: 1, pageSize: 20, search: username, status: 0 })).total).toBe(1);
+  }), 30_000);
+
   it("keeps account state and unrelated fields when patching a profile", () => withSubject(async (repo, id) => {
     await repo.upsertIdentityUserShadow({
       ...user(id), status: "inactive", email: "account@example.test", metadata: { legacyCreatedAt: 77 }
