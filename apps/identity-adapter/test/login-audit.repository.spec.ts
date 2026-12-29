@@ -36,3 +36,21 @@ it("reads a consistent count and page when the database proxy rejects prepared J
     expect(connection.release).toHaveBeenCalledOnce();
   } finally { await repository.onModuleDestroy(); }
 });
+
+it.each(["accounts", "access"])("uses the provisioned audit tables without schema changes in %s", async phase => {
+  vi.stubEnv("IDENTITY_SHARED_WRITE_PHASE", phase);
+  vi.stubEnv("IDENTITY_DB_HOST", "test-only");
+  vi.stubEnv("IDENTITY_DB_USER", "test-user");
+  const execute = vi.fn().mockResolvedValue([[]]);
+  const query = vi.fn();
+  vi.spyOn(mysql, "createPool").mockReturnValue({ execute, query, end: vi.fn() } as unknown as ReturnType<typeof mysql.createPool>);
+  const repository = new LoginAuditRepository();
+  try {
+    await expect(repository.getUserAudit(42)).resolves.toEqual({ stats: null, recentEvents: [] });
+    expect(query).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls.every(([sql]) => /^SELECT /.test(sql))).toBe(true);
+  } finally {
+    await repository.onModuleDestroy();
+  }
+});

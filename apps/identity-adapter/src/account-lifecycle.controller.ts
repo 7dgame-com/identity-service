@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Req, Res } from "@nestjs/common";
+import { Controller, ForbiddenException, Get, Post, Req, Res } from "@nestjs/common";
 import { AccountLifecycleScope, AccountLifecycleService } from "./account-lifecycle.service.js";
 
 @Controller()
@@ -15,14 +15,12 @@ export class AccountLifecycleController {
     };
   }
 
-  @Post("v1/auth/register")
-  authRegister(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
-    return this.forward("register", request, response, "/v1/auth/register");
-  }
-
-  @Post("v1/wechat/register")
-  wechatRegister(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
-    return this.forward("register", request, response, "/v1/wechat/register");
+  // Keep the old public URLs recognizable but never forward account creation or send codes.
+  @Post(["v1/auth/register", "v1/wechat/register", "v1/plugin-user/register", "v1/plugin-user/register-send-code"])
+  registrationDisabled(): never {
+    throw new ForbiddenException({
+      code: "FEATURE_DISABLED", feature: "web-registration", message: "请通过微信小程序完成注册"
+    });
   }
 
   @Get("v1/wechat/qrcode")
@@ -106,23 +104,13 @@ export class AccountLifecycleController {
   }
 
   @Get("v1/plugin-user/check-invitation")
-  checkInvitation(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
-    return this.forward("invitation", request, response, "/v1/plugin-user/check-invitation");
+  checkInvitation(): never {
+    return this.registrationDisabled();
   }
 
   @Get("v1/plugin-user/invitation-records")
   invitationRecords(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
     return this.forward("invitation", request, response, "/v1/plugin-user/invitation-records");
-  }
-
-  @Post("v1/plugin-user/register-send-code")
-  invitationRegisterSendCode(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
-    return this.forward("invitation", request, response, "/v1/plugin-user/register-send-code");
-  }
-
-  @Post("v1/plugin-user/register")
-  invitationRegister(@Req() request: AccountLifecycleExpressRequest, @Res({ passthrough: true }) response: AccountLifecycleExpressResponse) {
-    return this.forward("invitation", request, response, "/v1/plugin-user/register");
   }
 
   private async forward(

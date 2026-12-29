@@ -40,7 +40,7 @@ export class HealthController {
           },
           accountLifecycle: this.config.accountLifecycle.enabled ? "enabled" : "disabled",
           accountLifecycleScopes: {
-            register: this.config.accountLifecycle.registerEnabled ? "enabled" : "disabled",
+            register: "disabled",
             password: this.config.accountLifecycle.passwordEnabled ? "enabled" : "disabled",
             passwordChangeNative: this.config.accountLifecycle.passwordChangeNativeEnabled ? "enabled" : "disabled",
             passwordResetNative: this.config.accountLifecycle.passwordResetNativeEnabled ? "enabled" : "disabled",

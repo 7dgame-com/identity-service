@@ -59,3 +59,21 @@ describe("shared user permissions", () => {
     expect(JSON.stringify(result)).not.toMatch(/SELECT|secret|private/);
   });
 });
+
+describe("plugin role request validation", () => {
+  it.each([
+    { body: {}, authorized: false, status: 403, code: 2003 },
+    { body: {}, authorized: true, status: 400, code: 4001 },
+    { body: { role: "root" }, authorized: true, status: 400, code: 4001 },
+    { body: { role: "user" }, authorized: true, status: 404, code: 4004 }
+  ])("checks permissions, role and then user id for $body, authorized=$authorized", async ({ body, authorized, status, code }) => {
+    const query = vi.fn()
+      .mockResolvedValueOnce([[{ id: 9, status: 10 }]])
+      .mockResolvedValueOnce([[{ name: "admin" }]])
+      .mockResolvedValueOnce([authorized ? [grant(path), grant(business)] : []]);
+    const conn = { query } as unknown as PoolConnection;
+    const result = await executeSharedCommand(conn, { actorId: 9, action: plugin, body, params: {}, device: false });
+    expect(result).toMatchObject({ status, body: { code } });
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+});

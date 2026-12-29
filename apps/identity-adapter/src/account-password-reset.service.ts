@@ -1,5 +1,6 @@
 import { HttpException, Injectable, ServiceUnavailableException } from "@nestjs/common";
 import { z } from "zod";
+import { codeField, deliveryFields, emailField, passwordField } from "./account-fields.js";
 import {
   AccountLifecycleOperationInProgressError,
   AccountLifecycleOperationRepository,
@@ -15,20 +16,19 @@ import { PasswordResetChallengeError, PasswordResetChallengeRepository } from ".
 import { validatePasswordPolicy } from "./password-policy.js";
 
 const requestResetSchema = z.object({
-  email: z.string().trim().email(),
-  locale: z.string().trim().optional(),
-  i18n: z.record(z.string(), z.unknown()).optional()
+  email: emailField,
+  ...deliveryFields
 });
 
 const verifyCodeSchema = z.object({
-  email: z.string().trim().email(),
-  code: z.string().trim().regex(/^\d{6}$/)
+  email: emailField,
+  code: codeField
 });
 
 const resetSchema = z.object({
-  email: z.string().trim().email(),
-  code: z.string().trim().regex(/^\d{6}$/),
-  password: z.string().min(1).max(1024)
+  email: emailField,
+  code: codeField,
+  password: passwordField("新密码")
 });
 
 @Injectable()

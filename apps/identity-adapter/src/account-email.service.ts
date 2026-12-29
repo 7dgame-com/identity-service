@@ -1,5 +1,6 @@
 import { HttpException, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { z } from "zod";
+import { codeField, deliveryFields, emailField } from "./account-fields.js";
 import { AccountEmailRepository, EmailUserProfile, NativeEmailError, normalizeEmail } from "./account-email.repository.js";
 import { loadConfig } from "./config.js";
 import { EmailChangeTokenError, EmailChangeTokenRepository } from "./email-change-token.repository.js";
@@ -11,28 +12,26 @@ const basicEmailNativePaths = ["/v1/email/status", "/v1/email/send-verification"
 const emailChangeNativePaths = ["/v1/email/send-change-confirmation", "/v1/email/verify-change-confirmation", "/v1/email/unbind"];
 
 const sendVerificationSchema = z.object({
-  email: z.string().trim().email(),
-  locale: z.string().trim().optional(),
-  i18n: z.record(z.string(), z.unknown()).optional()
+  email: emailField,
+  ...deliveryFields
 });
 
 const verifyEmailSchema = z.object({
-  email: z.string().trim().email(),
-  code: z.string().trim().regex(/^\d{6}$/),
-  change_token: z.string().trim().optional()
+  email: emailField,
+  code: codeField,
+  change_token: z.string({ error: "改绑确认令牌必须是字符串" }).trim().optional()
 });
 
 const sendChangeConfirmationSchema = z.object({
-  locale: z.string().trim().optional(),
-  i18n: z.record(z.string(), z.unknown()).optional()
+  ...deliveryFields
 });
 
 const verifyChangeConfirmationSchema = z.object({
-  code: z.string().trim().regex(/^\d{6}$/)
+  code: codeField
 });
 
 const unbindEmailSchema = z.object({
-  code: z.string().trim().regex(/^\d{6}$/).optional()
+  code: codeField.optional()
 });
 
 export class EmailNativeFallbackRequiredError extends Error {
@@ -290,13 +289,13 @@ export class AccountEmailService {
     const email = normalizeEmail(getQueryParam(originalUrl, "email") ?? user.email ?? "");
     if (!email) {
       throw validationError({
-        email: ["email cannot be blank."]
+        email: ["邮箱地址不能为空"]
       });
     }
     const parsedEmail = z.string().email().safeParse(email);
     if (!parsedEmail.success) {
       throw validationError({
-        email: ["email is not a valid email address."]
+        email: ["邮箱格式不正确"]
       });
     }
 

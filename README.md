@@ -87,6 +87,22 @@ source events and per-user login stats in the identity database only. It does
 not write the legacy business database, does not bill users, does not deduct
 quota, and does not block login or content access.
 
+For a new database, use [the initialization script](deploy/mysql/init.sql).
+For an existing Identity database, run the following once with a migration
+account before enabling login audit or switching to shared writes. Replace
+`xrugc_identity` with the configured Identity database name.
+
+```sh
+mysql --database=xrugc_identity < deploy/mysql/migrations/20261229_login_audit_ip_address.sql
+mysql --database=xrugc_identity -e "SHOW COLUMNS FROM auth_login_events LIKE 'ip_address'"
+```
+
+Verify that the column is nullable and has type `varchar(45)`. The migration
+can run repeatedly and leaves older events intact with a null address.
+The shared service runs without DDL permissions. After enabling audit, verify
+a fresh test login appears in the account history. A successful login alone
+does not confirm that its audit event was saved.
+
 Required runtime settings when enabling it:
 
 ```bash
@@ -271,12 +287,20 @@ Grant/revoke rules:
 
 ## Phase 5 Account Lifecycle
 
-Account lifecycle migration is optional and disabled by default. Phase 5 starts
-with a compatibility layer: identity-adapter can expose the old account API
-paths and, when explicitly enabled, forward them to the legacy backend in
-`legacy-proxy` mode. This verifies routing and response compatibility before
-native register, password, email and invitation implementations replace the
-proxy one scope at a time.
+Visitors register through the WeChat mini program. The following public
+endpoints always return HTTP 403 with code `FEATURE_DISABLED` and feature
+`web-registration`, including in legacy proxy mode.
+
+- `POST /v1/auth/register`
+- `POST /v1/wechat/register`
+- `GET /v1/plugin-user/check-invitation`
+- `POST /v1/plugin-user/register-send-code`
+- `POST /v1/plugin-user/register`
+
+The authenticated administrative account writer and the internal mini program
+writer retain their existing permission and consent checks. Keep the latter
+off the public gateway. The legacy register flag still controls QR sign-in
+polling for existing users. It cannot restore public registration.
 
 Required runtime settings for the compatibility bridge:
 
@@ -289,33 +313,6 @@ IDENTITY_ACCOUNT_PASSWORD_ENABLED=false
 IDENTITY_ACCOUNT_EMAIL_ENABLED=false
 IDENTITY_ACCOUNT_INVITATION_ENABLED=false
 ```
-
-Native registration is the first native sub-spec. It remains disabled unless
-all register gates are enabled and a dedicated legacy write user is configured:
-
-```bash
-IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=true
-IDENTITY_ACCOUNT_LIFECYCLE_MODE=native
-IDENTITY_ACCOUNT_REGISTER_ENABLED=true
-IDENTITY_TOKEN_ISSUANCE_ENABLED=true
-LEGACY_WRITE_DB_HOST=10.206.0.14
-LEGACY_WRITE_DB_PORT=3306
-LEGACY_WRITE_DB_NAME=bujiaban_development
-LEGACY_WRITE_DB_USER=identity_writer
-LEGACY_WRITE_DB_PASSWORD=...
-```
-
-Native register currently covers:
-
-- `POST /v1/auth/register`
-- `POST /v1/wechat/register`
-
-It writes legacy-compatible `user`, `user_info`, `auth_assignment` and
-`wechat.user_id` data in a transaction, then issues the phase-4 identity token
-shape. `account_lifecycle_operations` records native register operations so the
-same register request can be retried without creating duplicate legacy users.
-Invitation register, password, email and invitation management remain separate
-native specs.
 
 Native password change is the first password sub-spec. It only covers
 authenticated `POST /v1/password/change`; reset-code, verify-code and reset
@@ -352,6 +349,9 @@ IDENTITY_EMAIL_WEBHOOK_URL=https://mail.internal/send
 IDENTITY_EMAIL_WEBHOOK_TOKEN=...
 IDENTITY_PASSWORD_RESET_CODE_HASH_SALT=...
 ```
+
+The native reset endpoint accepts `email`, a six-digit `code` and the new
+`password`. A legacy reset token alone is insufficient.
 
 Native password reset covers:
 
@@ -464,8 +464,7 @@ does not modify legacy Redis, deduct quota, send email, register users or write
 legacy `invitation_record`.
 
 Invitation management native is the next safe step after import review. It only
-covers management paths and dual-writes identity DB plus legacy Redis. The
-public invitation check can also be enabled as readonly native:
+covers management paths and dual-writes identity DB plus legacy Redis. Use these settings for management.
 
 ```bash
 IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=true
@@ -473,7 +472,6 @@ IDENTITY_ACCOUNT_LIFECYCLE_MODE=native
 IDENTITY_ACCOUNT_LIFECYCLE_LEGACY_API_BASE_URL=http://legacy-backend-api
 IDENTITY_ACCOUNT_INVITATION_ENABLED=true
 IDENTITY_ACCOUNT_INVITATION_MANAGEMENT_NATIVE_ENABLED=true
-IDENTITY_ACCOUNT_INVITATION_CHECK_NATIVE_ENABLED=true
 IDENTITY_ACCOUNT_INVITATION_RECORDS_NATIVE_ENABLED=true
 IDENTITY_TOKEN_ISSUANCE_ENABLED=true
 IDENTITY_INVITATION_REDIS_URL=redis://10.206.16.15:6379/0
@@ -484,19 +482,7 @@ Native invitation management covers:
 - `GET /v1/plugin-user/invitations`
 - `POST /v1/plugin-user/create-invitation`
 - `POST /v1/plugin-user/delete-invitation`
-- `GET /v1/plugin-user/check-invitation`
 - `GET /v1/plugin-user/invitation-records`
-
-It does not cover public invitation registration:
-
-- `POST /v1/plugin-user/register-send-code`
-- `POST /v1/plugin-user/register`
-
-Those public registration paths remain legacy/proxy.
-
-`check-invitation` reads identity DB and, when legacy Redis is configured,
-compares the result with Redis. If they differ, identity-service falls back to
-legacy/proxy.
 
 `invitation-records` is management-only and readonly. It reads legacy MySQL
 `invitation_record` joined with `user` and keeps the old snake_case response
@@ -508,8 +494,6 @@ Readiness endpoint:
 
 Prepared compatibility endpoints:
 
-- `POST /v1/auth/register`
-- `POST /v1/wechat/register`
 - `POST /v1/password/request-reset`
 - `POST /v1/password/verify-code`
 - `POST /v1/password/reset`
@@ -524,10 +508,7 @@ Prepared compatibility endpoints:
 - `GET /v1/plugin-user/invitations`
 - `POST /v1/plugin-user/create-invitation`
 - `POST /v1/plugin-user/delete-invitation`
-- `GET /v1/plugin-user/check-invitation`
 - `GET /v1/plugin-user/invitation-records`
-- `POST /v1/plugin-user/register-send-code`
-- `POST /v1/plugin-user/register`
 
 Safety rules:
 
@@ -553,8 +534,7 @@ Safety rules:
   `IDENTITY_ACCOUNT_INVITATION_DIAGNOSTICS_ENABLED=false` unless running a
   migration audit, and never expose `/internal/*` through public Traefik routes.
 - Invitation management native must only be enabled after Redis-to-identity
-  import dry-run has been reviewed. It still uses legacy Redis as the public
-  compatibility source and keeps invitation registration on legacy/proxy.
+  import dry-run has been reviewed. It still uses legacy Redis for management reads.
 - Invitation records native is readonly and management-only. Enable
   `IDENTITY_ACCOUNT_INVITATION_RECORDS_NATIVE_ENABLED=true` only after the
   legacy readonly MySQL account can read `invitation_record` and `user`.

@@ -7,6 +7,7 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../src/app.module.js";
 import { AccountEmailRepository } from "../src/account-email.repository.js";
+import { AccountRegistrationService } from "../src/account-registration.service.js";
 import { AccountInvitationService } from "../src/account-invitation.service.js";
 import { AccountLifecycleOperationRepository } from "../src/account-lifecycle-operation.repository.js";
 import { AccountPasswordRepository } from "../src/account-password.repository.js";
@@ -2577,7 +2578,7 @@ describe("identity-adapter readonly API", () => {
     await request(app.getHttpServer())
       .post("/v1/wechat/register")
       .send({ token: "wechat-token", username: "new-user", password: "123456" })
-      .expect(404);
+      .expect(403);
   });
 
   it("keeps IAM readonly views disabled by default", async () => {
@@ -3723,59 +3724,30 @@ describe("identity-adapter account lifecycle compatibility API", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("proxies enabled register endpoints without changing status or response shape", async () => {
+  it.each(["native", "legacy-proxy"])("blocks public registration before %s dispatch, even with old switches enabled", async mode => {
+    process.env.IDENTITY_ACCOUNT_LIFECYCLE_MODE = mode;
     process.env.IDENTITY_ACCOUNT_REGISTER_ENABLED = "true";
+    process.env.IDENTITY_SHARED_STANDARD_REGISTER_ENABLED = "true";
+    process.env.IDENTITY_SHARED_WECHAT_REGISTER_ENABLED = "true";
+    process.env.IDENTITY_ACCOUNT_INVITATION_ENABLED = "true";
+    process.env.IDENTITY_ACCOUNT_INVITATION_CHECK_NATIVE_ENABLED = "true";
     app = await createLifecycleTestApp();
-    const fetchMock = vi.fn(async () => {
-      return new Response(
-        JSON.stringify({
-          success: true,
-          message: "register",
-          uid: 42,
-          token: {
-            accessToken: "legacy-access-token",
-            refreshToken: "legacy-refresh-token"
-          }
-        }),
-        {
-          status: 201,
-          headers: { "Content-Type": "application/json" }
-        }
-      );
-    });
+    const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-
-    const response = await request(app.getHttpServer())
-      .post("/v1/wechat/register")
-      .set("Authorization", "Bearer existing-token")
-      .set("X-Forwarded-For", "10.0.0.2")
-      .set("User-Agent", "Vitest")
-      .send({ token: "wechat-token", username: "new-user", password: "123456" })
-      .expect(201);
-
-    expect(response.body).toMatchObject({
-      success: true,
-      message: "register",
-      uid: 42,
-      token: {
-        accessToken: "legacy-access-token",
-        refreshToken: "legacy-refresh-token"
-      }
+    const api = request(app.getHttpServer());
+    const disabled = { code: "FEATURE_DISABLED", feature: "web-registration", message: "请通过微信小程序完成注册" };
+    for (const path of ["auth/register", "wechat/register", "plugin-user/register", "plugin-user/register-send-code"]) {
+      await api.post("/v1/" + path).send({ username: "new-user", password: "Test-User!801" }).expect(403, disabled);
+    }
+    await api.get("/v1/plugin-user/check-invitation?code=abc123").expect(403, disabled);
+    const health = await api.get("/health").expect(200);
+    expect(health.body.capabilities.accountLifecycleScopes.register).toBe("disabled");
+    const readiness = await api.get("/internal/account-lifecycle/readiness").expect(200);
+    expect(readiness.body.data).toMatchObject({
+      nativeRegisterConfigured: false, nativeInvitationCheckConfigured: false,
+      scopes: { register: false, invitationCheckNative: false }
     });
-
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
-    expect(url.toString()).toBe("http://legacy-api/v1/wechat/register");
-    const headers = init.headers as Headers;
-    expect(headers.get("Authorization")).toBe("Bearer existing-token");
-    expect(headers.get("X-Forwarded-For")).toBe("10.0.0.2");
-    expect(headers.get("User-Agent")).toBe("Vitest");
-    expect(headers.get("X-Identity-Lifecycle-Proxy")).toBe("1");
-    expect(JSON.parse(String(init.body))).toEqual({
-      token: "wechat-token",
-      username: "new-user",
-      password: "123456"
-    });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("proxies WeChat QR login polling through the register lifecycle scope", async () => {
@@ -3914,24 +3886,14 @@ describe("identity-adapter account lifecycle compatibility API", () => {
     expect(refreshUrl.toString()).toBe("https://auth.bujiaban.com/v1/wechat/refresh?token=wechat-token");
   });
 
-  it("preserves query strings for invitation compatibility endpoints", async () => {
+  it("preserves query strings for invitation records", async () => {
     process.env.IDENTITY_ACCOUNT_INVITATION_ENABLED = "true";
     app = await createLifecycleTestApp();
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ valid: true, remaining: 2 }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" }
-      });
-    });
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ data: [] }), { status: 200 }));
     vi.stubGlobal("fetch", fetchMock);
-
-    const response = await request(app.getHttpServer())
-      .get("/v1/plugin-user/check-invitation?code=abc123")
-      .expect(200);
-
-    expect(response.body).toEqual({ valid: true, remaining: 2 });
+    await request(app.getHttpServer()).get("/v1/plugin-user/invitation-records?code=abc123").expect(200);
     const [url, init] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
-    expect(url.toString()).toBe("http://legacy-api/v1/plugin-user/check-invitation?code=abc123");
+    expect(url.toString()).toBe("http://legacy-api/v1/plugin-user/invitation-records?code=abc123");
     expect(init.body).toBeUndefined();
   });
 });
@@ -10212,12 +10174,12 @@ describe("identity-adapter native invitation management API", () => {
 
     expect(readiness.body.data).toMatchObject({
       nativeInvitationManagementConfigured: true,
-      nativeInvitationCheckConfigured: true,
+      nativeInvitationCheckConfigured: false,
       nativeInvitationRecordsConfigured: true,
       scopes: {
         invitation: true,
         invitationManagementNative: true,
-        invitationCheckNative: true,
+        invitationCheckNative: false,
         invitationRecordsNative: true
       }
     });
@@ -10399,39 +10361,17 @@ describe("identity-adapter native invitation management API", () => {
     expect(url.toString()).toBe("http://legacy-api/v1/plugin-user/invitation-records?code=abc123");
   });
 
-  it("keeps public invitation registration endpoints on legacy proxy", async () => {
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ code: 0, message: "legacy register" }), {
-        status: 201,
-        headers: { "Content-Type": "application/json" }
-      });
-    });
-    vi.stubGlobal("fetch", fetchMock);
+  // Exercise the internal invitation reader independently of the retired public endpoint.
+  const checkInvitation = (code: string) => app!.get(AccountInvitationService).handle(
+    "/v1/plugin-user/check-invitation", {}, { originalUrl: "/v1/plugin-user/check-invitation?code=" + code }
+  );
 
-    const response = await request(app!.getHttpServer())
-      .post("/v1/plugin-user/register")
-      .send({
-        inviteCode: "abc123",
-        username: "new-user",
-        password: "R3gister!234",
-        email: "new@example.com",
-        verificationCode: "123456"
-      })
-      .expect(201);
-
-    expect(response.body).toEqual({ code: 0, message: "legacy register" });
-    const [url] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
-    expect(url.toString()).toBe("http://legacy-api/v1/plugin-user/register");
-  });
-
-  it("checks invitations from identity DB without requiring authentication", async () => {
+  it("checks invitations from identity DB internally", async () => {
     const future = Math.floor(Date.now() / 1000) + 3600;
     identityRepository.rows.set("abc123", identityInvite("abc123", { remaining: 2, expiresAt: future }));
     redisReader.invitations = [legacyInvite("abc123", { remaining: 2, expiresAt: future })];
 
-    const response = await request(app!.getHttpServer())
-      .get("/v1/plugin-user/check-invitation?code=abc123")
-      .expect(200);
+    const response = await checkInvitation("abc123");
 
     expect(response.body).toEqual({
       valid: true,
@@ -10447,12 +10387,8 @@ describe("identity-adapter native invitation management API", () => {
     identityRepository.rows.set("used-up", identityInvite("used-up", { remaining: 0, expiresAt: future, status: "used_up" }));
     redisReader.configured = false;
 
-    const expired = await request(app!.getHttpServer())
-      .get("/v1/plugin-user/check-invitation?code=expired")
-      .expect(200);
-    const usedUp = await request(app!.getHttpServer())
-      .get("/v1/plugin-user/check-invitation?code=used-up")
-      .expect(200);
+    const expired = await checkInvitation("expired");
+    const usedUp = await checkInvitation("used-up");
 
     expect(expired.body).toEqual({
       valid: false,
@@ -10464,29 +10400,12 @@ describe("identity-adapter native invitation management API", () => {
     });
   });
 
-  it("falls back to legacy proxy when identity DB and legacy Redis check results differ", async () => {
+  it("reports mismatches to the internal caller without reopening the public route", async () => {
     const future = Math.floor(Date.now() / 1000) + 3600;
     identityRepository.rows.set("abc123", identityInvite("abc123", { remaining: 2, expiresAt: future }));
     redisReader.invitations = [legacyInvite("abc123", { remaining: 1, expiresAt: future })];
-    const fetchMock = vi.fn(async () => {
-      return new Response(JSON.stringify({ valid: true, remaining: 1, expiresAt: future }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" }
-      });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    const response = await request(app!.getHttpServer())
-      .get("/v1/plugin-user/check-invitation?code=abc123")
-      .expect(200);
-
-    expect(response.body).toEqual({
-      valid: true,
-      remaining: 1,
-      expiresAt: future
-    });
-    const [url] = fetchMock.mock.calls[0] as unknown as [URL, RequestInit];
-    expect(url.toString()).toBe("http://legacy-api/v1/plugin-user/check-invitation?code=abc123");
+    await expect(checkInvitation("abc123")).rejects.toThrow("identity invitation check differs");
+    await request(app!.getHttpServer()).get("/v1/plugin-user/check-invitation?code=abc123").expect(403);
   });
 });
 
@@ -10521,165 +10440,54 @@ describe("identity-adapter native register lifecycle API", () => {
     app = null;
   });
 
-  it("reports native register readiness separately from the lifecycle flag", async () => {
-    registrationRepository.configured = false;
+  it("cannot start public registration even with a ready native writer", async () => {
+    const api = request(app!.getHttpServer());
+    const readiness = await api.get("/internal/account-lifecycle/readiness").expect(200);
+    expect(readiness.body.data).toMatchObject({ nativeRegisterConfigured: false, scopes: { register: false } });
+    await api.post("/v1/auth/register").send({ username: "new-user@example.com", password: "R3gister!234" }).expect(403);
+    await api.post("/v1/wechat/register").send({ token: "wechat-token", username: "new-user", password: "R3gister!234" }).expect(403);
+    expect(registrationRepository.users.size).toBe(0);
+    expect(registrationRepository.wechatBindings.get("wechat-token")).toBeNull();
+  });
 
-    const readiness = await request(app!.getHttpServer()).get("/internal/account-lifecycle/readiness").expect(200);
-    expect(readiness.body.data).toMatchObject({
-      enabled: true,
-      mode: "native",
-      nativeRegisterConfigured: false,
-      scopes: {
-        register: true
+  // Keep testing the existing native writer directly. Only mini program consent can trigger HTTP registration.
+  const register = (input: { username: string; password: string; token?: string }) =>
+    app!.get(AccountRegistrationService).register(input.token ? "/v1/wechat/register" : "/v1/auth/register", input);
+
+  it.each([undefined, "wechat-token"])("keeps native registration idempotent for token %s", async token => {
+    const payload = { token, username: "new-user@example.com", password: "R3gister!234" };
+    const first = await register(payload);
+    const second = await register(payload);
+    expect(first).toMatchObject({
+      status: token ? 200 : 201,
+      body: { success: true, message: "register", uid: 1000, token: { tokenType: "Bearer", refreshToken: "refresh-1" } }
+    });
+    const credentials = (first.body as { token: { token: string; accessToken: string } }).token;
+    expect(credentials.token).toBe(credentials.accessToken);
+    expect(decodeJwtPayload(credentials.accessToken)).toMatchObject({
+      iss: "identity-register-test", aud: "xrugc-register", sub: "1000", uid: 1000, username: payload.username, roles: ["user"]
+    });
+    expect(second.body).toMatchObject({ uid: 1000, token: { refreshToken: "refresh-2" } });
+    if (token) expect(registrationRepository.wechatBindings.get(token)).toBe(1000);
+    await expect(register({ ...payload, password: "Different!234" })).rejects.toMatchObject({
+      status: 400,
+      response: token ? "already registered,1000" : {
+        username: ['Username "new-user@example.com" has already been taken.'], message: "username already exists"
       }
     });
-
-    await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "new-user@example.com", password: "R3gister!234" })
-      .expect(503);
-  });
-
-  it("creates a native standard registration and returns a token compatible with phase 4", async () => {
-    const response = await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "new-user@example.com", password: "R3gister!234" })
-      .expect(201);
-
-    expect(response.body).toMatchObject({
-      success: true,
-      message: "register",
-      uid: 1000,
-      token: {
-        tokenType: "Bearer",
-        refreshToken: "refresh-1"
-      }
-    });
-    expect(response.body.token.token).toBe(response.body.token.accessToken);
-
-    const payload = decodeJwtPayload(response.body.token.accessToken);
-    expect(payload).toMatchObject({
-      iss: "identity-register-test",
-      aud: "xrugc-register",
-      sub: "1000",
-      uid: 1000,
-      username: "new-user@example.com",
-      roles: ["user"]
-    });
-  });
-
-  it("keeps repeated native standard registration idempotent", async () => {
-    const first = await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "retry-user@example.com", password: "R3gister!234" })
-      .expect(201);
-
-    const second = await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "retry-user@example.com", password: "R3gister!234" })
-      .expect(201);
-
-    expect(first.body.uid).toBe(1000);
-    expect(second.body.uid).toBe(1000);
-    expect(second.body.token.refreshToken).toBe("refresh-2");
     expect(registrationRepository.users.size).toBe(1);
   });
 
-  it("does not issue a token when a completed native standard registration is retried with a different password", async () => {
-    await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "retry-user@example.com", password: "R3gister!234" })
-      .expect(201);
-
-    const response = await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "retry-user@example.com", password: "Different!234" })
-      .expect(400);
-
-    expect(response.body).toMatchObject({
-      username: ['Username "retry-user@example.com" has already been taken.'],
-      message: "username already exists"
+  it("keeps native WeChat binding and password validation errors", async () => {
+    const account = { username: "new-user@example.com", password: "R3gister!234" };
+    for (const [token, response] of [["missing-token", "no wechat"], ["registered-wechat-token", "already registered,24"]]) {
+      await expect(register({ ...account, token })).rejects.toMatchObject({ status: 400, response });
+    }
+    await expect(register({ ...account, password: "123456" })).rejects.toMatchObject({
+      status: 400, response: { password: expect.arrayContaining([
+        "密码长度不能少于 8 个字符", "密码必须在大写字母、小写字母、数字、特殊字符中至少包含 3 类"
+      ]) }
     });
-    expect(response.body.token).toBeUndefined();
-    expect(registrationRepository.users.size).toBe(1);
-  });
-
-  it("creates a native wechat registration and binds the wechat token once", async () => {
-    const response = await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "wechat-token", username: "wechat-user@example.com", password: "R3gister!234" })
-      .expect(200);
-
-    expect(response.body).toMatchObject({
-      success: true,
-      message: "register",
-      uid: 1000,
-      token: {
-        refreshToken: "refresh-1"
-      }
-    });
-    expect(registrationRepository.wechatBindings.get("wechat-token")).toBe(1000);
-
-    await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "wechat-token", username: "other-user@example.com", password: "R3gister!234" })
-      .expect(400);
-  });
-
-  it("keeps repeated native wechat registration idempotent for the same request", async () => {
-    const payload = { token: "wechat-token", username: "wechat-retry@example.com", password: "R3gister!234" };
-
-    const first = await request(app!.getHttpServer()).post("/v1/wechat/register").send(payload).expect(200);
-    const second = await request(app!.getHttpServer()).post("/v1/wechat/register").send(payload).expect(200);
-
-    expect(first.body.uid).toBe(1000);
-    expect(second.body.uid).toBe(1000);
-    expect(second.body.token.refreshToken).toBe("refresh-2");
-    expect(registrationRepository.users.size).toBe(1);
-  });
-
-  it("does not issue a token when a completed native wechat registration is retried with a different password", async () => {
-    await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "wechat-token", username: "wechat-retry@example.com", password: "R3gister!234" })
-      .expect(200);
-
-    const response = await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "wechat-token", username: "wechat-retry@example.com", password: "Different!234" })
-      .expect(400);
-
-    expect(response.text).toContain("already registered,1000");
-    expect(response.body.token).toBeUndefined();
-    expect(registrationRepository.users.size).toBe(1);
-  });
-
-  it("keeps legacy-compatible errors for wechat registration edge cases", async () => {
-    const noWechat = await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "missing-token", username: "wechat-user@example.com", password: "R3gister!234" })
-      .expect(400);
-    expect(noWechat.text).toContain("no wechat");
-
-    const registered = await request(app!.getHttpServer())
-      .post("/v1/wechat/register")
-      .send({ token: "registered-wechat-token", username: "wechat-user@example.com", password: "R3gister!234" })
-      .expect(400);
-    expect(registered.text).toContain("already registered,24");
-  });
-
-  it("returns password policy errors in the existing frontend-friendly shape", async () => {
-    const response = await request(app!.getHttpServer())
-      .post("/v1/auth/register")
-      .send({ username: "new-user@example.com", password: "123456" })
-      .expect(400);
-
-    expect(response.body.password).toEqual(
-      expect.arrayContaining([
-        "密码长度不能少于 8 个字符",
-        "密码必须在大写字母、小写字母、数字、特殊字符中至少包含 3 类"
-      ])
-    );
   });
 });
 
@@ -10717,6 +10525,18 @@ describe("identity-adapter native password lifecycle API", () => {
     process.env = { ...originalEnv };
     await app?.close();
     app = null;
+  });
+
+  it("keeps Chinese validation errors for missing change-password fields", async () => {
+    const login = await loginAs(app!, "guanfei");
+    const response = await request(app!.getHttpServer()).post("/v1/password/change")
+      .set("Authorization", "Bearer " + login.accessToken).send({}).expect(400);
+    expect(response.body.error).toEqual({
+      code: "VALIDATION_ERROR", message: "请求参数验证失败",
+      details: {
+        old_password: ["旧密码不能为空"], new_password: ["新密码不能为空"], confirm_password: ["确认新密码不能为空"]
+      }
+    });
   });
 
   it("changes password with an identity token and revokes identity refresh sessions", async () => {
@@ -10883,6 +10703,18 @@ describe("identity-adapter native password reset lifecycle API", () => {
     app = null;
   });
 
+  it("validates password reset fields in Chinese and keeps code-based reset mandatory", async () => {
+    const api = request(app!.getHttpServer());
+    const invalidEmail = await api.post("/v1/password/request-reset").send({ email: "bad" }).expect(400);
+    expect(invalidEmail.body.error.details).toEqual({ email: ["邮箱格式不正确"] });
+    const invalidCode = await api.post("/v1/password/verify-code").send({ email: " ", code: "12" }).expect(400);
+    expect(invalidCode.body.error.details).toEqual({ email: ["邮箱地址不能为空"], code: ["验证码必须是 6 位数字"] });
+    const reset = await api.post("/v1/password/reset").send({ token: "legacy", password: "" }).expect(400);
+    expect(reset.body.error.details).toEqual({
+      email: ["邮箱地址不能为空"], code: ["验证码不能为空"], password: ["新密码不能为空"]
+    });
+  });
+
   it("reports reset native as not ready when email delivery is disabled", async () => {
     emailDelivery.configured = false;
 
@@ -11022,6 +10854,18 @@ describe("identity-adapter native email lifecycle API", () => {
     process.env = { ...originalEnv };
     await app?.close();
     app = null;
+  });
+
+  it("returns localized validation details for verification and change requests", async () => {
+    const api = request(app!.getHttpServer());
+    const authorization = "Bearer " + (await loginAs(app!, "guanfei")).accessToken;
+    const missing = await api.post("/v1/email/verify").set("Authorization", authorization).send({}).expect(400);
+    expect(missing.body.error.details).toEqual({ email: ["邮箱地址不能为空"], code: ["验证码不能为空"] });
+    const malformed = await api.post("/v1/email/verify-change-confirmation").set("Authorization", authorization)
+      .send({ code: "12ab34" }).expect(400);
+    expect(malformed.body.error.details).toEqual({ code: ["验证码必须是 6 位数字"] });
+    const cooldown = await api.get("/v1/email/cooldown?email=bad").set("Authorization", authorization).expect(400);
+    expect(cooldown.body.error.details).toEqual({ email: ["邮箱格式不正确"] });
   });
 
   it("reports email native as not ready when email delivery is disabled", async () => {

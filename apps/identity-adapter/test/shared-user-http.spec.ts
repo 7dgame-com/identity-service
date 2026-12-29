@@ -178,9 +178,13 @@ describe("shared user ingress", () => {
   it("never reopens blocked registration or proxies shared credentials back to the main API", async () => {
     const api = await start();
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network"));
-    for (const route of ["auth/register", "wechat/register", "plugin-user/register", "plugin-user/create-invitation"]) {
-      await api.post("/v1/" + route).send({}).expect(404);
+    for (const route of ["auth/register", "wechat/register", "plugin-user/register", "plugin-user/register-send-code"]) {
+      await api.post("/v1/" + route).send({}).expect(403, {
+        code: "FEATURE_DISABLED", feature: "web-registration", message: "请通过微信小程序完成注册"
+      });
     }
+    await api.get("/v1/plugin-user/check-invitation").expect(403);
+    await api.post("/v1/plugin-user/create-invitation").send({}).expect(404);
     await api.post("/v1/password/change").set("Authorization", token).send({}).expect(503);
     expect(fetchSpy).not.toHaveBeenCalled();
   });

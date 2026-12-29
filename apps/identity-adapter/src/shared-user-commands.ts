@@ -269,10 +269,7 @@ async function assignRole(ctx: Context, target: SharedUserRow, roles: string[], 
   const { conn, body } = ctx;
   const role = str(legacy ? body.auth : body.role);
   if (legacy && ctx.roles.includes("admin") && ["root", "admin"].includes(role)) return httpError(400, "权限不足");
-  if (!roleLevels.has(role) || role === "root") {
-    return legacy ? httpError(400, "无效的权限") : invalid(role === "root"
-      ? "不允许通过此接口分配 root 角色" : "无效的角色，有效值: root, admin, manager, user");
-  }
+  if (legacy && (!roleLevels.has(role) || role === "root")) return httpError(400, "无效的权限");
   if (["organization_id", "organization_ids", "organizationId", "organizationIds", "campus_id", "campusId",
     "scope", "scope_id", "scopeId", "scope_type", "scopeType"].some(key => Object.hasOwn(body, key))) {
     return invalid("全局角色不支持组织范围授权");
@@ -300,6 +297,12 @@ async function modifyTarget(ctx: Context): Promise<Result> {
   const assigning = action.endsWith("/auth") || action.endsWith("/change-role");
   if (legacy && highestLevel(ctx.roles) < 3) return httpError(403, "权限不足");
   if (action === "v1/person/create") return httpError(403, "旧版人员创建已停用");
+  // Plugin clients expect invalid role errors before target lookup, after authorization.
+  if (assigning && !legacy) {
+    const role = str(body.role);
+    if (!roleLevels.has(role)) return invalid("无效的角色，有效值: root, admin, manager, user");
+    if (role === "root") return invalid("不允许通过此接口分配 root 角色");
+  }
   const id = idOf(legacy && !assigning ? params.id : body.id);
   if (!id) return legacy ? httpError(400, "缺乏 id 数据") : missing();
   if (legacy && assigning && body.auth == null) return httpError(400, "缺乏 auth 数据");

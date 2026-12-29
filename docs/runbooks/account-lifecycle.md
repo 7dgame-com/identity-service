@@ -54,39 +54,15 @@ The legacy backend URL must resolve to a backend that still runs lifecycle
 provider `legacy`. The proxy adds `X-Identity-Lifecycle-Proxy: 1`; the main
 backend uses that marker to avoid proxy loops.
 
-## Dev Native Register Test
+## Public registration checks
 
-Enable only register native after proxy routing and token issuance have already
-passed:
-
-```bash
-IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=true
-IDENTITY_ACCOUNT_LIFECYCLE_MODE=native
-IDENTITY_ACCOUNT_REGISTER_ENABLED=true
-IDENTITY_ACCOUNT_PASSWORD_ENABLED=false
-IDENTITY_ACCOUNT_EMAIL_ENABLED=false
-IDENTITY_ACCOUNT_INVITATION_ENABLED=false
-IDENTITY_TOKEN_ISSUANCE_ENABLED=true
-LEGACY_WRITE_DB_HOST=10.206.0.14
-LEGACY_WRITE_DB_PORT=3306
-LEGACY_WRITE_DB_NAME=bujiaban_development
-LEGACY_WRITE_DB_USER=identity_writer
-LEGACY_WRITE_DB_PASSWORD=...
-```
-
-Verify readiness includes `"nativeRegisterConfigured": true`.
-
-Native register writes:
-
-- `user`
-- `user_info`
-- `auth_assignment`
-- `wechat.user_id` for `/v1/wechat/register`
-- `account_lifecycle_operations` for register idempotency and audit
-
-Do not enable native invitation/register-send-code in this step. Invitation
-quota and email verification remain legacy until their own native specs are
-implemented and tested.
+Guest registration is available through the WeChat mini program only.
+With the register flag enabled for QR sign-in, check that the public
+registration endpoints in [the account lifecycle guide](../../README.md#phase-5-account-lifecycle)
+still return HTTP 403 and `FEATURE_DISABLED`. The health endpoint must show
+`accountLifecycleScopes.register` as `disabled` and lifecycle readiness must
+show `scopes.register` and `nativeRegisterConfigured` as false.
+Retain the existing sign-in and administrator creation tests separately.
 
 ## Dev Native Password Change Test
 
@@ -315,7 +291,6 @@ IDENTITY_ACCOUNT_LIFECYCLE_MODE=native
 IDENTITY_ACCOUNT_LIFECYCLE_LEGACY_API_BASE_URL=http://legacy-backend-api
 IDENTITY_ACCOUNT_INVITATION_ENABLED=true
 IDENTITY_ACCOUNT_INVITATION_MANAGEMENT_NATIVE_ENABLED=true
-IDENTITY_ACCOUNT_INVITATION_CHECK_NATIVE_ENABLED=true
 IDENTITY_ACCOUNT_INVITATION_RECORDS_NATIVE_ENABLED=true
 IDENTITY_TOKEN_ISSUANCE_ENABLED=true
 IDENTITY_INVITATION_REDIS_URL=redis://10.206.16.15:6379/0
@@ -330,13 +305,7 @@ Native invitation management covers:
 - `GET /v1/plugin-user/invitations`
 - `POST /v1/plugin-user/create-invitation`
 - `POST /v1/plugin-user/delete-invitation`
-- `GET /v1/plugin-user/check-invitation`
 - `GET /v1/plugin-user/invitation-records`
-
-It keeps these public registration paths on legacy/proxy:
-
-- `POST /v1/plugin-user/register-send-code`
-- `POST /v1/plugin-user/register`
 
 Expected safety behavior:
 
@@ -344,8 +313,6 @@ Expected safety behavior:
 - `create-invitation` writes `identity_invitations` and then legacy Redis.
 - `delete-invitation` marks `identity_invitations` deleted and deletes legacy Redis.
 - Elevated roles only: `root`, `admin`, `manager`.
-- `check-invitation` is public readonly, reads identity DB, and falls back to
-  legacy/proxy if identity DB and legacy Redis disagree.
 - `invitation-records` is management-only readonly, reads legacy MySQL
   `invitation_record` joined with `user`, and returns the old snake_case array.
   It does not change quota, Redis, identity DB, users or registration state.
@@ -360,8 +327,7 @@ Expected safety behavior:
 6. Test internal accounts only.
 7. Observe errors and latency for one release window.
 8. Write a native sub-spec for that scope before replacing proxy behavior.
-9. For register native, enable only `/v1/auth/register` and
-   `/v1/wechat/register`; keep invitation registration on legacy.
+9. Verify all retired guest registration endpoints return HTTP 403.
 10. For password native, enable only `/v1/password/change`; keep reset/code on
     legacy proxy.
 11. Enable password reset native only after mail webhook delivery has been
@@ -372,9 +338,7 @@ Expected safety behavior:
 14. Enable invitation records native only after the legacy readonly MySQL
     account can read `invitation_record` and `user`; it can be disabled
     independently.
-15. Do not enable native invitation registration before Redis invite data,
-    identity DB invite data, quota ledger and legacy `invitation_record` are
-    reconciled and dual-write has been tested.
+15. Verify authenticated invitation management remains available.
 
 ## Main Backend Flags
 
@@ -386,36 +350,18 @@ IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=false
 IDENTITY_ACCOUNT_LIFECYCLE_FALLBACK=true
 ```
 
-To proxy only registration:
-
-```bash
-IDENTITY_ACCOUNT_LIFECYCLE_PROVIDER=identity
-IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=true
-IDENTITY_ACCOUNT_REGISTER_ENABLED=true
-IDENTITY_ACCOUNT_PASSWORD_ENABLED=false
-IDENTITY_ACCOUNT_EMAIL_ENABLED=false
-IDENTITY_ACCOUNT_INVITATION_ENABLED=false
-```
-
 ## Rollback
 
 - Turn off the affected scope first.
 - If needed, set `IDENTITY_ACCOUNT_LIFECYCLE_PROVIDER=legacy` on the main backend.
 - If needed, set `IDENTITY_ACCOUNT_LIFECYCLE_ENABLED=false` on identity-service.
 - No database rollback is required for the proxy bridge.
-- For native register, successful user creation is a real legacy-compatible
-  registration. Do not delete users as routine rollback; disable the flag and
-  handle accidental test accounts manually.
-
 ## Remediation
 
 | Problem | Action |
 |---|---|
 | Proxy loop | Confirm `X-Identity-Lifecycle-Proxy` reaches the main backend and the legacy base URL points to a legacy provider backend. |
 | Legacy backend unavailable | Disable the scope or keep backend fallback enabled. |
-| Native register cannot write old user data | Disable `IDENTITY_ACCOUNT_REGISTER_ENABLED`, confirm `LEGACY_WRITE_DB_*`, and retry only after readiness is green. |
-| Native register issued user but frontend failed after token | Keep the created user; retry login through normal auth and inspect identity refresh session. |
-| User retries the same register request | Confirm `account_lifecycle_operations` has a completed operation; identity-service should issue a new token without creating a second user. |
 | Native password change fails for valid user | Disable `IDENTITY_ACCOUNT_PASSWORD_CHANGE_NATIVE_ENABLED`; confirm identity token issuer/audience and `LEGACY_WRITE_DB_*`. |
 | User retries the same password change | Confirm `account_lifecycle_operations` has completed `password.change`; identity-service should return success without rewriting the password. |
 | Native password reset email is not delivered | Disable `IDENTITY_ACCOUNT_PASSWORD_RESET_NATIVE_ENABLED`; confirm webhook logs and keep legacy reset enabled. |

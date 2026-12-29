@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS `auth_login_events` (
   `event_type` VARCHAR(64) NOT NULL DEFAULT 'login',
   `success` TINYINT(1) NOT NULL DEFAULT 1,
   `occurred_at` DATETIME(3) NOT NULL,
+  `ip_address` VARCHAR(45) NULL,
   `ip_address_hash` CHAR(64) NULL,
   `user_agent_hash` CHAR(64) NULL,
   `source` VARCHAR(64) NOT NULL DEFAULT 'legacy-backend',

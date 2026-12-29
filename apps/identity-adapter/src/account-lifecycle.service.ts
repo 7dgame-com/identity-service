@@ -34,16 +34,16 @@ export class AccountLifecycleService {
       enabled: accountLifecycle.enabled,
       mode: accountLifecycle.mode,
       legacyProxyConfigured: Boolean(accountLifecycle.legacyApiBaseUrl),
-      nativeRegisterConfigured: this.accountRegistration.isNativeReady(),
+      nativeRegisterConfigured: false,
       nativePasswordChangeConfigured: this.accountPassword.isChangeNativeReady(),
       nativePasswordResetConfigured: this.accountPasswordReset.isResetNativeReady(),
       nativeEmailVerifyConfigured: this.accountEmail.isVerifyNativeReady(),
       nativeEmailChangeConfigured: this.accountEmail.isChangeNativeReady(),
       nativeInvitationManagementConfigured: this.accountInvitation.isManagementNativeReady(),
-      nativeInvitationCheckConfigured: this.accountInvitation.isCheckNativeReady(),
+      nativeInvitationCheckConfigured: false,
       nativeInvitationRecordsConfigured: this.accountInvitation.isRecordsNativeReady(),
       scopes: {
-        register: accountLifecycle.registerEnabled,
+        register: false,
         password: accountLifecycle.passwordEnabled,
         passwordChangeNative: accountLifecycle.passwordChangeNativeEnabled,
         passwordResetNative: accountLifecycle.passwordResetNativeEnabled,
@@ -52,7 +52,7 @@ export class AccountLifecycleService {
         emailChangeNative: accountLifecycle.emailChangeNativeEnabled,
         invitation: accountLifecycle.invitationEnabled,
         invitationManagementNative: accountLifecycle.invitationManagementNativeEnabled,
-        invitationCheckNative: accountLifecycle.invitationCheckNativeEnabled,
+        invitationCheckNative: false,
         invitationRecordsNative: accountLifecycle.invitationRecordsNativeEnabled
       }
     };

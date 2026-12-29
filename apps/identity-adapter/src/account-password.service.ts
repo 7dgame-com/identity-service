@@ -1,5 +1,6 @@
 import { HttpException, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { z } from "zod";
+import { passwordField } from "./account-fields.js";
 import {
   AccountLifecycleOperationInProgressError,
   AccountLifecycleOperationRepository,
@@ -14,9 +15,9 @@ import { LegacySessionRevocationService } from "./legacy-session-revocation.serv
 import { validatePasswordPolicy } from "./password-policy.js";
 
 const changePasswordSchema = z.object({
-  old_password: z.string().min(1).max(1024),
-  new_password: z.string().min(1).max(1024),
-  confirm_password: z.string().min(1).max(1024)
+  old_password: passwordField("旧密码"),
+  new_password: passwordField("新密码"),
+  confirm_password: passwordField("确认新密码")
 });
 
 @Injectable()

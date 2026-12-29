@@ -178,3 +178,38 @@ describe.skipIf(!port)("organization login events with MySQL and real HTTP login
       .query({ ...baseQuery, organization_id: ["7", "8"] }).set("Authorization", `Bearer ${adminToken}`).expect(400);
   });
 });
+
+it.runIf(Boolean(port))("installs the raw IP column on fresh and existing Identity audit schemas without losing history", async () => {
+  const { readFileSync } = await import("node:fs");
+  const schema = readFileSync("deploy/mysql/init.sql", "utf8");
+  const migration = readFileSync("deploy/mysql/migrations/20261229_login_audit_ip_address.sql", "utf8");
+  const db = "login_audit_migration_" + process.pid;
+  const conn = await mysql.createConnection({ ...mysqlServerKey("IDENTITY_DB"), host: "127.0.0.1", port: Number(port), user: "root", password });
+  let created = false;
+  try {
+    await conn.query("CREATE DATABASE " + db);
+    created = true;
+    await conn.query("USE " + db);
+    const ddl = schema.match(/CREATE TABLE IF NOT EXISTS `auth_login_events`[^;]+;/)?.[0];
+    if (!ddl) throw new Error("Missing auth_login_events initialization SQL");
+    await conn.query(ddl);
+    const columns = async () => (await conn.query("SHOW COLUMNS FROM auth_login_events LIKE 'ip_address'"))[0];
+    const expected = [expect.objectContaining({ Field: "ip_address", Type: "varchar(45)", Null: "YES" })];
+    expect(await columns()).toEqual(expected);
+    await conn.query("ALTER TABLE auth_login_events DROP COLUMN ip_address");
+    await conn.query("INSERT INTO auth_login_events (event_key, occurred_at) VALUES ('existing', NOW())");
+    const upgrade = async () => {
+      for (const sql of migration.split(";").filter(part => part.trim())) await conn.query(sql);
+    };
+    await upgrade();
+    expect(await columns()).toEqual(expected);
+    await conn.query("INSERT INTO auth_login_events (event_key, occurred_at, ip_address) VALUES ('new', NOW(), '::1')");
+    await upgrade();
+    expect((await conn.query("SELECT event_key, ip_address FROM auth_login_events ORDER BY id"))[0]).toEqual([
+      { event_key: "existing", ip_address: null }, { event_key: "new", ip_address: "::1" }
+    ]);
+  } finally {
+    if (created) await conn.query("DROP DATABASE " + db);
+    await conn.end();
+  }
+}, 30_000);
