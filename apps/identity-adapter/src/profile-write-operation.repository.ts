@@ -1,3 +1,6 @@
+import {
+  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata, writeResponseReplayMetadata
+} from "./write-operation-evidence.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
@@ -113,7 +116,7 @@ export class ProfileWriteOperationRepository implements OnModuleDestroy {
         input.legacyUserId ?? null,
         input.identityUserId ?? null,
         new Date(),
-        stringifyJson(redactProfileWriteMetadata(input.metadata))
+        stringifyJson(redactProfileWriteOperationMetadata(input.metadata))
       ]
     );
 
@@ -188,7 +191,7 @@ export class ProfileWriteOperationRepository implements OnModuleDestroy {
         input.errorCode ?? null,
         input.status,
         new Date(),
-        stringifyJson(redactProfileWriteMetadata(input.metadata)),
+        stringifyJson(redactProfileWriteOperationMetadata(input.metadata)),
         input.operationKey
       ]
     );
@@ -349,28 +352,10 @@ export function profileWriteRequestFingerprint(payload: unknown): string {
   return createHash("sha256").update(`update-profile\u001f${stableStringify(sanitized)}`).digest("hex");
 }
 
-export function redactProfileWriteMetadata(value: unknown): Record<string, unknown> {
-  const redacted = redactProfileWriteEvidence(value);
-  if (redacted && typeof redacted === "object" && !Array.isArray(redacted)) {
-    return redacted as Record<string, unknown>;
-  }
-
-  return { value: redacted };
-}
-
-export function redactProfileWriteEvidence(value: unknown): unknown {
-  return redactValue(value, 0, {});
-}
-
-export function profileWriteResponseReplayMetadata(input: { status: number; body: unknown }): Record<string, unknown> {
-  return {
-    responseReplay: {
-      httpStatus: input.status,
-      body: redactValue(input.body, 0, { preserveBusinessCode: true }),
-      redacted: true
-    }
-  };
-}
+export const redactProfileWriteMetadata = redactWriteMetadata;
+export const redactProfileWriteOperationMetadata = redactWriteOperationMetadata;
+export const redactProfileWriteEvidence = redactWriteEvidence;
+export const profileWriteResponseReplayMetadata = writeResponseReplayMetadata;
 
 export function profileWriteCompensationMetadata(input: {
   phase: "legacy" | "identity" | "replay";
@@ -396,54 +381,7 @@ export function profileWriteCompensationMetadata(input: {
 export function profileWriteReplayResponseFromOperation(
   operation: Pick<ProfileWriteOperationRecord, "status" | "metadata">
 ): ProfileWriteReplayResponse | null {
-  if (operation.status !== "completed") {
-    return null;
-  }
-
-  const responseReplay = recordValue(operation.metadata.responseReplay);
-  const httpStatus = Number(responseReplay?.httpStatus);
-  if (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 599 || !("body" in responseReplay)) {
-    return null;
-  }
-
-  return {
-    status: httpStatus,
-    body: responseReplay.body
-  };
-}
-
-function redactValue(value: unknown, depth: number, options: { preserveBusinessCode?: boolean }): unknown {
-  if (depth > 8) {
-    return "[truncated]";
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1, options));
-  }
-
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-
-  const output: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (isSecretKey(key, options)) {
-      output[key] = "[redacted]";
-      continue;
-    }
-
-    output[key] = redactValue(child, depth + 1, options);
-  }
-
-  return output;
-}
-
-function isSecretKey(key: string, options: { preserveBusinessCode?: boolean }): boolean {
-  if (options.preserveBusinessCode && key.toLowerCase() === "code") {
-    return false;
-  }
-
-  return /password|passwd|pwd|token|secret|credential|authorization|cookie|code|key/i.test(key);
+  return completedWriteResponse(operation);
 }
 
 function stableStringify(value: unknown): string {
@@ -494,10 +432,6 @@ function dateString(value: unknown): string | null {
 
 function shortDigest(value: unknown): string {
   return createHash("sha256").update(String(value ?? "")).digest("hex").slice(0, 16);
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 function nullableString(value: unknown): string | null {

@@ -69,7 +69,8 @@ import {
   ProfileWriteOperationRecord,
   ProfileWriteOperationRecentRow,
   ProfileWriteOperationRepository,
-  ProfileWriteOperationSummaryRow
+  ProfileWriteOperationSummaryRow,
+  redactProfileWriteOperationMetadata
 } from "../src/profile-write-operation.repository.js";
 import { sanitizeMetadata } from "../src/login-audit.service.js";
 import { clientIpFromRequest } from "../src/auth.controller.js";
@@ -553,7 +554,7 @@ class FakeProfileWriteOperationRepository {
         identityStatus: null,
         compensationStatus: "none",
         errorCode: null,
-        metadata: input.metadata ?? {}
+        metadata: redactProfileWriteOperationMetadata(input.metadata ?? {})
       });
     }
 
@@ -584,7 +585,7 @@ class FakeProfileWriteOperationRepository {
       identityStatus: input.identityStatus ?? current.identityStatus,
       compensationStatus: input.compensationStatus ?? current.compensationStatus,
       errorCode: input.errorCode ?? null,
-      metadata: input.metadata ?? {}
+      metadata: redactProfileWriteOperationMetadata(input.metadata ?? {})
     });
   }
 
@@ -4749,6 +4750,7 @@ describe("identity-adapter profile write legacy-proxy API", () => {
     process.env.IDENTITY_IAM_PROFILE_WRITE_DUAL_WRITE_EXECUTION_ENABLED = "true";
     process.env.IDENTITY_IAM_PROFILE_WRITE_ROLLOUT_MODE = "full";
     const operations = new FakeProfileWriteOperationRepository();
+    const update = vi.spyOn(operations, "update");
     const iamRepository = new FakeIamRepository();
     iamRepository.failNextUpsertIdentityUserProfileShadow = true;
     app = await createLifecycleTestApp(undefined, iamRepository, undefined, operations);
@@ -4780,7 +4782,9 @@ describe("identity-adapter profile write legacy-proxy API", () => {
       compensationStatus: "required",
       errorCode: "Error"
     });
-    expect(operation?.metadata).toMatchObject({
+    // The service supplies the diagnostic code. Storage keeps it in the
+    // dedicated error column and masks the duplicate in unstructured metadata.
+    expect(update.mock.calls[0][0].metadata).toMatchObject({
       compensation: {
         required: true,
         phase: "identity",
@@ -4788,6 +4792,12 @@ describe("identity-adapter profile write legacy-proxy API", () => {
         errorCode: "Error",
         legacyStatus: 200,
         identityStatus: "failed"
+      }
+    });
+    expect(operation?.metadata).toMatchObject({
+      compensation: {
+        required: true, phase: "identity", reason: "identity-profile-shadow-write-failed",
+        errorCode: "[redacted]", legacyStatus: 200, identityStatus: "failed"
       }
     });
   });

@@ -1,3 +1,6 @@
+import {
+  completedWriteResponse, redactWriteEvidence, redactWriteMetadata, redactWriteOperationMetadata, writeResponseReplayMetadata
+} from "./write-operation-evidence.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { createHash } from "node:crypto";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
@@ -520,54 +523,10 @@ export function pluginUserWriteRequestFingerprint(route: PluginUserWriteRoute, p
   return createHash("sha256").update(`${route}\u001f${stableStringify(sanitized)}`).digest("hex");
 }
 
-export function redactPluginUserWriteMetadata(value: unknown): Record<string, unknown> {
-  const redacted = redactPluginUserWriteEvidence(value);
-  if (redacted && typeof redacted === "object" && !Array.isArray(redacted)) {
-    return redacted as Record<string, unknown>;
-  }
-
-  return { value: redacted };
-}
-
-/**
- * Operation metadata is redacted again at the repository boundary so callers
- * cannot accidentally persist secrets. A response replay has already been
- * sanitized by pluginUserWriteResponseReplayMetadata(); preserve only its
- * top-level business code so a completed retry keeps the legacy response
- * contract. Nested verification codes and all other secret-shaped fields stay
- * redacted.
- */
-export function redactPluginUserWriteOperationMetadata(value: unknown): Record<string, unknown> {
-  const redacted = redactPluginUserWriteMetadata(value);
-  const sourceReplay = recordValue(recordValue(value).responseReplay);
-  const sourceBody = recordValue(sourceReplay.body);
-  const replay = recordValue(redacted.responseReplay);
-  const body = recordValue(replay.body);
-  const businessCode = sourceBody.code;
-
-  if (
-    (typeof businessCode === "number" && Number.isFinite(businessCode)) ||
-    (typeof businessCode === "string" && businessCode.length <= 80)
-  ) {
-    body.code = businessCode;
-  }
-
-  return redacted;
-}
-
-export function redactPluginUserWriteEvidence(value: unknown): unknown {
-  return redactValue(value, 0, {});
-}
-
-export function pluginUserWriteResponseReplayMetadata(input: { status: number; body: unknown }): Record<string, unknown> {
-  return {
-    responseReplay: {
-      httpStatus: input.status,
-      body: redactValue(input.body, 0, { preserveBusinessCode: true }),
-      redacted: true
-    }
-  };
-}
+export const redactPluginUserWriteMetadata = redactWriteMetadata;
+export const redactPluginUserWriteOperationMetadata = redactWriteOperationMetadata;
+export const redactPluginUserWriteEvidence = redactWriteEvidence;
+export const pluginUserWriteResponseReplayMetadata = writeResponseReplayMetadata;
 
 export function pluginUserWriteCompensationMetadata(input: {
   phase: "legacy" | "identity" | "replay";
@@ -593,54 +552,7 @@ export function pluginUserWriteCompensationMetadata(input: {
 export function pluginUserWriteReplayResponseFromOperation(
   operation: Pick<PluginUserWriteOperationRecord, "status" | "metadata">
 ): PluginUserWriteReplayResponse | null {
-  if (operation.status !== "completed") {
-    return null;
-  }
-
-  const responseReplay = recordValue(operation.metadata.responseReplay);
-  const httpStatus = Number(responseReplay?.httpStatus);
-  if (!Number.isInteger(httpStatus) || httpStatus < 100 || httpStatus > 599 || !("body" in responseReplay)) {
-    return null;
-  }
-
-  return {
-    status: httpStatus,
-    body: responseReplay.body
-  };
-}
-
-function redactValue(value: unknown, depth: number, options: { preserveBusinessCode?: boolean }): unknown {
-  if (depth > 8) {
-    return "[truncated]";
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => redactValue(item, depth + 1, options));
-  }
-
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-
-  const output: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (isSecretKey(key, options, depth)) {
-      output[key] = "[redacted]";
-      continue;
-    }
-
-    output[key] = redactValue(child, depth + 1, options);
-  }
-
-  return output;
-}
-
-function isSecretKey(key: string, options: { preserveBusinessCode?: boolean }, depth: number): boolean {
-  if (options.preserveBusinessCode && depth === 0 && key.toLowerCase() === "code") {
-    return false;
-  }
-
-  return /password|passwd|pwd|token|secret|credential|authorization|cookie|code|key/i.test(key);
+  return completedWriteResponse(operation);
 }
 
 function stableStringify(value: unknown): string {
@@ -691,10 +603,6 @@ function dateString(value: unknown): string | null {
 
 function shortDigest(value: unknown): string {
   return createHash("sha256").update(String(value ?? "")).digest("hex").slice(0, 16);
-}
-
-function recordValue(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 function nullableString(value: unknown): string | null {
