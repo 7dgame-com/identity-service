@@ -4,6 +4,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { AccountRegistrationRepository } from "../src/account-registration.repository.js";
 import { managedUserOrder } from "../src/managed-user-list.js";
 import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
+import { directRoles, directRolesByUser } from "../src/legacy-role-assignments.js";
 import { executeSharedCommand, authorizeSharedPermission } from "../src/shared-user-commands.js";
 import { verifyLegacyPassword } from "../src/legacy-password.js";
 
@@ -188,6 +189,19 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect((await command(plugin + "delete-user", 2, { id: 4 })).revokeUserIds).toEqual([4]);
     expect(await read("SELECT * FROM work")).toEqual([{ id: 2, author_id: 5 }]);
     expect(await read("SELECT user_id FROM auth_assignment WHERE user_id='4'")).toHaveLength(0);
+  });
+
+  it("matches individually locked roles even for padded IDs, mixed-case names and permission entries", async () => {
+    await conn.query("INSERT INTO auth_assignment(user_id,item_name) VALUES ('04','root'),('4 ','Manager'),('6','Admin')");
+    const ids = [4, 6, 5];
+    const grouped = await directRolesByUser(conn, ids);
+    for (const id of ids) {
+      expect(grouped.get(id)?.slice().sort()).toEqual((await directRoles(conn, id)).sort());
+    }
+    expect(grouped.get(4)?.slice().sort()).toEqual(["manager", "user"]);
+    expect(grouped.get(6)?.slice().sort()).toEqual(["admin", "user"]);
+    const result = await command("v1/plugin-campus/password", 3, { organization_id: 1, user_ids: [4, 6] });
+    expect(result).toMatchObject({ status: 403, body: { code: 2003, data: { user_id: 6 } } });
   });
 
   it("A09–A10 rechecks campus scope, handles per-row failures and forbids device credentials", async () => {

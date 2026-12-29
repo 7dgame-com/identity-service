@@ -4,8 +4,9 @@ import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/prom
 import { hashLegacyPassword } from "./legacy-password.js";
 import { validatePasswordPolicy, type PasswordPolicyContext } from "./password-policy.js";
 import {
-  authorizeSharedPermission, directRoles, hasExistingAccountData, lockUser, type SharedUserRow
+  authorizeSharedPermission, hasExistingAccountData, lockUser, type SharedUserRow
 } from "./shared-user-permissions.js";
+import { directRoles, directRolesByUser } from "./legacy-role-assignments.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
@@ -378,9 +379,10 @@ async function lockCampusMembers({ conn, actorId, roles }: Context, org: number,
     `SELECT u.id,u.username,u.email FROM user u JOIN user_organization o ON o.user_id=u.id
       WHERE o.organization_id=? AND u.id<>?${selected} ORDER BY u.username,u.id FOR UPDATE`,
     org, actorId, ...(requested.length ? [requested] : []));
+  const assignments = await directRolesByUser(conn, members.map(user => user.id));
   const manageable = new Map<number, CampusCandidate<CampusMember>>();
   for (const user of members) {
-    const role = campusRole(roles, await directRoles(conn, user.id));
+    const role = campusRole(roles, assignments.get(user.id) ?? []);
     if (role) manageable.set(+user.id, { user, role });
   }
   return manageable;

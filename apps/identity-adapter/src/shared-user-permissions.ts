@@ -21,14 +21,6 @@ export async function lockUser(conn: PoolConnection, id: number): Promise<Shared
   return rows[0];
 }
 
-export async function directRoles(conn: PoolConnection, id: number): Promise<string[]> {
-  const [rows] = await conn.query<RowDataPacket[]>(
-    `SELECT i.name FROM auth_assignment a JOIN auth_item i ON i.name=a.item_name AND i.type=1
-     WHERE a.user_id=? LOCK IN SHARE MODE`, [String(id)]
-  );
-  return rows.map(row => row.name);
-}
-
 // Call after inserting the new user and before creating any dependent rows.
 // Reject a reused id rather than deleting or adopting historical data.
 export async function hasExistingAccountData(conn: PoolConnection, id: number): Promise<boolean> {

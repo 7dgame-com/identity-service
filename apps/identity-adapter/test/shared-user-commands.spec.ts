@@ -215,16 +215,46 @@ describe("campus password changes in the shared transaction", () => {
     const { query, run } = campus("manager", "5,2,5,8", { roles: ["root"] });
     query.mockResolvedValueOnce([[{ user_id: 9 }]])
       .mockResolvedValueOnce([[{ id: 2 }, { id: 5 }]])
-      .mockResolvedValueOnce([[{ name: "user" }]])
-      .mockResolvedValueOnce([[{ name: "user" }, { name: "admin" }]]);
+      .mockResolvedValueOnce([[
+        { user_id: 5, name: "user" }, { user_id: 2, name: "user" }, { user_id: 5, name: "admin" }
+      ]]);
     expect(await run()).toEqual({
       status: 403, body: { code: 2003, message: "存在不可管理的目标账号", data: { user_id: 5 } }
     });
     expect(query.mock.calls.slice(4)).toEqual([
       [expect.stringMatching(/AND u.id IN \(\?\) ORDER BY u.username,u.id FOR UPDATE$/), [6, 9, [5, 2, 8]]],
-      [expect.stringContaining("a.user_id=? LOCK IN SHARE MODE"), ["2"]],
-      [expect.stringContaining("a.user_id=? LOCK IN SHARE MODE"), ["5"]]
+      [expect.stringMatching(/u.id IN \(\?\).*LOCK IN SHARE MODE$/s), [[2, 5]]]
     ]);
+  });
+
+  it("locks roles in bounded groups without losing the request order across batches", async () => {
+    const ids = Array.from({ length: 401 }, (_, i) => i + 20);
+    const { query, run } = campus("root", ids.slice().reverse());
+    query.mockResolvedValueOnce([ids.map(id => ({ id, username: "user" + id }))]);
+    for (let start = 0; start < ids.length; start += 200) {
+      const group = ids.slice(start, start + 200);
+      query.mockResolvedValueOnce([group.map(user_id => ({ user_id, name: [45, 420].includes(user_id) ? "root" : "user" }))]);
+    }
+    expect(await run()).toMatchObject({ status: 403, body: { data: { user_id: 420 } } });
+    expect(query).toHaveBeenCalledTimes(7);
+    expect(query.mock.calls.slice(4).map(([, args]) => args[0].length)).toEqual([200, 200, 1]);
+    for (const [sql] of query.mock.calls.slice(4)) {
+      expect(sql).toContain("CAST(u.id AS CHAR CHARACTER SET ascii)");
+      expect(sql).toMatch(/type\s*=\s*1/);
+      expect(sql).toMatch(/LOCK IN SHARE MODE$/);
+    }
+  });
+
+  it("preserves the first missing assignment and does not query roles for an empty scope", async () => {
+    const empty = campus("root", [5]);
+    empty.query.mockResolvedValueOnce([[]]);
+    expect(await empty.run()).toMatchObject({ status: 403, body: { data: { user_id: 5 } } });
+    expect(empty.query).toHaveBeenCalledTimes(4);
+    const mixed = campus("root", [7, 5, 6]);
+    mixed.query.mockResolvedValueOnce([[{ id: 5 }, { id: 6 }, { id: 7 }]])
+      .mockResolvedValueOnce([[{ user_id: 6, name: "user" }, { user_id: 7, name: "user" }]]);
+    expect(await mixed.run()).toMatchObject({ status: 403, body: { data: { user_id: 5 } } });
+    expect(mixed.query).toHaveBeenCalledTimes(5);
   });
 
   it("excludes a single admin in explicit batch mode before validating the password", async () => {
