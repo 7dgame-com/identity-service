@@ -1,13 +1,15 @@
-// Legacy accepts objects, arrays and their JSON text forms, including single
-// quotes. Only an explicit null clears info. Undefined denotes invalid input.
+function parse(text: string): unknown {
+  try { return JSON.parse(text); } catch { return undefined; }
+}
+
+// Only a literal null clears the field. Single quotes are a fallback for
+// older clients. Replacing them in valid JSON can split a value in two.
 export function decodeProfileInfo(value: unknown): object | null | undefined {
   if (value === null) return null;
   if (typeof value === "string") {
-    try {
-      value = JSON.parse(value.replaceAll("'", '"'));
-    } catch {
-      return undefined;
-    }
+    const text = value;
+    value = parse(text);
+    if (value === undefined && text.includes("'")) value = parse(text.replaceAll("'", '"'));
   }
   return value !== null && typeof value === "object" ? value : undefined;
 }

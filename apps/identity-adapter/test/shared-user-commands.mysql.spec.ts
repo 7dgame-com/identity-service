@@ -164,6 +164,14 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT user_id FROM user_info WHERE user_id=5")).toHaveLength(1);
   });
 
+  it("saves JSON strings with apostrophes without changing the object or array shape", async () => {
+    const info = { name: "O'Reilly", list: ["one','two"], text: "x','other':'y" };
+    const response = await command("v1/user/update", 4, { info: JSON.stringify(info) });
+    expect(response).toMatchObject({ status: 200, body: { data: { userInfo: { info } } } });
+    const [stored] = await read("SELECT info FROM user_info WHERE user_id=4");
+    expect(typeof stored.info === "string" ? JSON.parse(stored.info) : stored.info).toEqual(info);
+  });
+
   it("checks nickname storage after authorization, before changing account and profile fields", async () => {
     const invalid = "🚲".repeat(256);
     expect(await command(plugin + "update-user", 4, { id: 5, nickname: invalid })).toMatchObject({ status: 403 });

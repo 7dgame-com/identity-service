@@ -88,6 +88,8 @@ describe("dual-write profile payloads", () => {
 
   it.each([
     { info: '{"lang":"中文","nested":{"empty":null}}', expected: { lang: "中文", nested: { empty: null } } },
+    { info: JSON.stringify({ name: "O'Reilly" }), expected: { name: "O'Reilly" } },
+    { info: JSON.stringify(["first','last"]), expected: ["first','last"] },
     { info: "{'list':[1,null]}", expected: { list: [1, null] } },
     { info: '[1,{"item":true}]', expected: [1, { item: true }] },
     { info: "[]", expected: [] },
@@ -105,10 +107,10 @@ describe("dual-write profile payloads", () => {
 
   it("redacts nested fields in both the pending operation and the stored profile", async () => {
     const { submit, begin, write } = fixture();
-    await submit({ info: JSON.stringify({ details: [{ name: "kept", token: "private-value" }] }) });
+    await submit({ info: JSON.stringify({ details: [{ name: "user's name", token: "private-value" }] }) });
     expect(JSON.stringify(begin.mock.calls)).not.toContain("private-value");
     expect(write.mock.calls[0][0].metadata.profile).toEqual({
-      info: { details: [{ name: "kept", token: "[redacted]" }] }
+      info: { details: [{ name: "user's name", token: "[redacted]" }] }
     });
   });
 
