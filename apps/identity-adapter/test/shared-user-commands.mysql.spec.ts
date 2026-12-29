@@ -41,9 +41,11 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         `CREATE TABLE user (id INT PRIMARY KEY AUTO_INCREMENT,username VARCHAR(100) UNIQUE,nickname VARCHAR(255),
           status INT DEFAULT 10, email VARCHAR(255) UNIQUE,email_verified_at INT,password_hash VARCHAR(255),auth_key VARCHAR(32),
           created_at INT DEFAULT 1, updated_at INT DEFAULT 1)`,
+        "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80)," +
+          "user_id INT NOT NULL, FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)",
         `CREATE TABLE user_info (id INT PRIMARY KEY AUTO_INCREMENT,user_id INT,info JSON,avatar_id INT,
-          gold INT DEFAULT 0,points INT DEFAULT 0,FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE)`,
-        "CREATE TABLE file (id INT PRIMARY KEY,md5 VARCHAR(100),type VARCHAR(50), url VARCHAR(120),filename VARCHAR(100),size INT,`key` VARCHAR(80))",
+          gold INT DEFAULT 0,points INT DEFAULT 0,FOREIGN KEY (user_id) REFERENCES user(id) ON DELETE CASCADE,
+          FOREIGN KEY (avatar_id) REFERENCES file(id) ON DELETE CASCADE)`,
         "CREATE TABLE auth_item(name VARCHAR(100) PRIMARY KEY,type INT,description TEXT,rule_name VARCHAR(100))",
         "CREATE TABLE auth_rule(name VARCHAR(100) PRIMARY KEY,data BLOB)",
         "CREATE TABLE auth_item_child(parent VARCHAR(100),child VARCHAR(100),PRIMARY KEY(parent,child))",
@@ -61,7 +63,7 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         await setup.execute("INSERT INTO user_info(id,user_id,info,gold,points) VALUES (?,6,?,?,?)",
           [id, JSON.stringify({ original: id }), id, id]);
       }
-      await setup.query("INSERT INTO file(id,url) VALUES (8,'avatar')");
+      await setup.query("INSERT INTO file(id,user_id,url) VALUES (8,3,'avatar')");
       await setup.query("INSERT INTO work VALUES (1,4),(2,5)");
       await setup.query("INSERT INTO organization(id,title,name) VALUES(1,'A','alpha'),(2,'B','beta')");
       await setup.query("INSERT INTO user_organization VALUES (3,1),(4,1),(5,2),(6,1)");
@@ -119,6 +121,21 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
         [4, ["user"], [1]], [5, ["user"], [2]], [6, ["user"], [1]]
       ]);
     } finally { await reader.onModuleDestroy(); }
+  });
+
+  it("prevents deletion of an avatar owner until the profile write commits", async () => {
+    expect((await command("v1/user/update", 4, { avatar_id: 8 })).status).toBe(200);
+    const other = await pool.getConnection();
+    try {
+      await other.query("USE shared_commands_test");
+      await other.beginTransaction();
+      await expect(other.query("SELECT id FROM user WHERE id=3 FOR UPDATE NOWAIT")).rejects.toMatchObject({ errno: 3572 });
+      const [unrelated] = await other.query("SELECT id FROM user WHERE id=5 FOR UPDATE NOWAIT");
+      expect(unrelated).toEqual([{ id: 5 }]);
+    } finally {
+      await other.rollback();
+      other.release();
+    }
   });
 
   it("A01 updates only the caller, preserves balances and creates no duplicate profile", async () => {
@@ -246,6 +263,20 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
       expect(await read("SELECT id FROM user_info WHERE user_id=77771")).toHaveLength(0);
       expect(await read("SELECT item_name FROM auth_assignment WHERE user_id='77771'")).toEqual([{ item_name: "admin" }]);
     } finally { await registration.onModuleDestroy(); }
+  });
+
+  it.each(["v1/person/delete", plugin + "delete-user"])("%s only clears the avatar of another account", async action => {
+    await conn.query("INSERT INTO file(id,user_id) VALUES(9,4)");
+    await conn.query("INSERT INTO user_info(user_id,avatar_id,gold,points) VALUES(5,9,20,37),(5,8,17,29)");
+    await conn.query("INSERT INTO auth_assignment(user_id,item_name) VALUES('04','manager')");
+    const result = await command(action, 1, { id: 4 }, { id: "4" });
+    expect(result).toMatchObject({ status: 200, revokeUserIds: [4] });
+    expect(await read("SELECT id FROM file WHERE id=9")).toHaveLength(0);
+    expect(await read("SELECT id FROM user_info WHERE user_id=4")).toHaveLength(0);
+    expect(await read("SELECT avatar_id,gold,points FROM user_info WHERE user_id=5 ORDER BY id")).toEqual([
+      { avatar_id: null, gold: 20, points: 37 }, { avatar_id: 8, gold: 17, points: 29 }
+    ]);
+    expect(await read("SELECT user_id FROM auth_assignment WHERE user_id IN ('4','04')")).toEqual([{ user_id: "04" }]);
   });
 
   it("A04–A06 revokes disabled, password-changed and deleted users while protecting self and root", async () => {

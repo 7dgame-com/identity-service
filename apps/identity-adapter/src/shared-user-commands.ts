@@ -11,6 +11,7 @@ import { directRoles, directRolesByUser } from "./legacy-role-assignments.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
+import { deleteLockedAccount, lockProfile } from "./shared-user-avatars.js";
 import { nicknameValidator, validNickname } from "./shared-user-nickname.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
@@ -80,7 +81,7 @@ async function managed(conn: PoolConnection, user: SharedUserRow, roles: string[
     organizations: await organizations(conn, id) };
 }
 
-async function updateProfile({ conn, actor, roles, body }: Context): Promise<Result> {
+async function updateProfile({ conn, actor, roles, body }: Context, avatarLocked: boolean): Promise<Result> {
   const badProfile = () => httpError(400, "用户资料无效");
   const nickname = body.nickname === undefined ? actor.nickname : body.nickname;
   if (nickname !== null && typeof nickname !== "string") return badProfile();
@@ -93,8 +94,7 @@ async function updateProfile({ conn, actor, roles, body }: Context): Promise<Res
   }
   if (body.avatar_id !== undefined) {
     const avatar = idOf(body.avatar_id);
-    if (body.avatar_id !== null && body.avatar_id !== "" &&
-        (!avatar || !(await rows(conn, "SELECT id FROM file WHERE id=? LOCK IN SHARE MODE", avatar)).length)) return badProfile();
+    if (body.avatar_id !== null && body.avatar_id !== "" && !avatarLocked) return badProfile();
     changes.avatar_id = avatar || null;
   }
   await write(conn, "UPDATE user SET nickname=?,updated_at=? WHERE id=?", nickname, now(), actor.id);
@@ -304,9 +304,7 @@ async function modifyTarget(ctx: Context, action: TargetAction): Promise<Result>
   if (restriction === "legacy") return httpError(400, "权限不足");
   if (assigning) return assignRole(ctx, target, roles, legacy);
   if (deleting) {
-    await write(conn, "DELETE FROM auth_assignment WHERE user_id=?", String(id));
-    const { affectedRows } = await write(conn, "DELETE FROM user WHERE id=?", id);
-    if (affectedRows !== 1) return missing();
+    if (!await deleteLockedAccount(conn, id)) return missing();
     return success(legacy ? { success: true } : { code: 0, message: "删除成功" }, [id]);
   }
   if (!legacy) return updateAccount(ctx, target, roles);
@@ -441,9 +439,11 @@ export async function executeSharedCommand(conn: PoolConnection, req: Command): 
   const { actorId, action, body } = req;
   try {
     if (!idOf(actorId)) return denied();
-    const actor = await lockUser(conn, actorId);
-    if (!actor || +actor.status !== 10) return httpError(401, "Your request was made with invalid credentials.");
     const command = sharedAction(action);
+    const { actor, avatarLocked } = command?.kind === "profile"
+      ? await lockProfile(conn, actorId, idOf(body.avatar_id))
+      : { actor: await lockUser(conn, actorId), avatarLocked: false };
+    if (!actor || +actor.status !== 10) return httpError(401, "Your request was made with invalid credentials.");
     if (command?.kind === "touch") {
       if (body.id !== undefined && idOf(body.id) !== actorId) return denied();
       if (!actor.username?.trim()) return httpError(400, "save error");
@@ -453,7 +453,7 @@ export async function executeSharedCommand(conn: PoolConnection, req: Command): 
     }
     const roles = await directRoles(conn, actorId);
     const ctx: Context = { ...req, actor, roles, conn };
-    if (command?.kind === "profile") return await updateProfile(ctx);
+    if (command?.kind === "profile") return await updateProfile(ctx, avatarLocked);
     if (req.device) return httpError(403, "Device SN sessions cannot create or change account credentials.");
     if (command?.kind === "campusPassword") return await campusPassword(ctx);
     if (!command || command.kind === "invitation") return httpError(404, "Not Found");
