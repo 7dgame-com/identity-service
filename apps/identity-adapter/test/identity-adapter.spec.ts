@@ -1,3 +1,4 @@
+import type { IdentityShadowRelations } from "../src/iam-shadow-writer.js";
 import type { LegacyRbacSnapshot } from "../src/legacy-rbac-snapshot.js";
 import "reflect-metadata";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -813,7 +814,7 @@ class FakeIamRepository {
     email: string | null;
     status: string;
     metadata: Record<string, unknown>;
-  }) {
+  }, relations: IdentityShadowRelations = {}) {
     if (this.failNextUpsertIdentityUserShadow) {
       this.failNextUpsertIdentityUserShadow = false;
       throw new Error("InjectedIdentityShadowFailure");
@@ -848,6 +849,17 @@ class FakeIamRepository {
         updatedAt: null
       }
     ]);
+    const ids = { identityUserId: input.identityUserId, legacyUserId: input.legacyUserId };
+    let count = 1;
+    if (relations.roles) count += await this.replaceRoleAssignmentsShadow(input.legacyUserId,
+      relations.roles.map(roleName => ({ ...ids, roleName, source: "legacy-shadow" })));
+    if (relations.organizations) count += await this.replaceOrganizationMembershipsShadow(input.legacyUserId,
+      relations.organizations.map(org => ({ ...ids, ...org, source: "legacy-shadow" })));
+    if (relations.plugin) {
+      await this.upsertPluginSubjectMap({ ...ids, ...relations.plugin });
+      count++;
+    }
+    return count;
   }
 
   async upsertPluginSubjectMap(input: {

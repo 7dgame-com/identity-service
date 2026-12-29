@@ -119,6 +119,7 @@ jobs:
           apps/identity-adapter/test/iam-organization-write.mysql.spec.ts
           apps/identity-adapter/test/invitation-write.mysql.spec.ts
           apps/identity-adapter/test/iam-reconciliation.mysql.spec.ts
+          apps/identity-adapter/test/iam-shadow.mysql.spec.ts
 
       - name: Run organization login events MySQL integration tests
         env:

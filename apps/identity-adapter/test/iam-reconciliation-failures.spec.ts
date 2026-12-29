@@ -19,7 +19,7 @@ function subject() {
   const repository = {
     isConfigured: () => true,
     createReconciliationRun: vi.fn().mockResolvedValue("fixture-attempt"),
-    upsertIdentityUserShadow: vi.fn(),
+    upsertIdentityUserShadow: vi.fn().mockResolvedValue(1),
     getIdentityUserByLegacyId: vi.fn().mockResolvedValue(null),
     finishReconciliationRun: vi.fn()
   };
@@ -32,7 +32,7 @@ function subject() {
 describe("reconciliation failure handling", () => {
   it.each(["shadow", "comparison", "result"])("closes a failed %s stage and records confirmed work only", async stage => {
     const { repository, service } = subject();
-    if (stage === "shadow") repository.upsertIdentityUserShadow.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    if (stage === "shadow") repository.upsertIdentityUserShadow.mockResolvedValueOnce(1).mockRejectedValueOnce(failure);
     if (stage === "comparison") repository.getIdentityUserByLegacyId.mockRejectedValueOnce(failure);
     if (stage === "result") repository.finishReconciliationRun.mockRejectedValueOnce(failure);
     await expect(service.reconcile(run)).rejects.toBe(failure);

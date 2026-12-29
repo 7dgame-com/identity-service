@@ -1,8 +1,9 @@
+import { writeIdentityShadow, type IdentityShadowChange, type IdentityShadowRelations } from "./iam-shadow-writer.js";
 import { startRun, finishRun, publicRunMetadata } from "./iam-reconciliation-ledger.js";
 import { schemaInitializer } from "./schema-initializer.js";
 import { managedUserOrder, managedUserPage, managedUserSearch, type ManagedUserListInput } from "./managed-user-list.js";
 import { Injectable, OnModuleDestroy } from "@nestjs/common";
-import mysql, { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import mysql, { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
 import { withMysqlTransaction } from "./mysql-transaction.js";
@@ -135,29 +136,6 @@ export interface IdentityUserProfileShadowInput {
   username: string | null;
   status?: string;
   metadata: Record<string, unknown>;
-}
-
-export interface PluginSubjectMapInput {
-  identityUserId: string;
-  legacyUserId: number;
-  status?: "active" | "inactive";
-  metadata: Record<string, unknown>;
-}
-
-export interface RoleShadowInput {
-  identityUserId: string;
-  legacyUserId: number;
-  roleName: string;
-  source: string;
-}
-
-export interface OrganizationShadowInput {
-  identityUserId: string;
-  legacyUserId: number;
-  organizationId: number;
-  organizationRole: string | null;
-  source: string;
-  metadata?: Record<string, unknown>;
 }
 
 export interface IamPermissionPolicyVersionRow {
@@ -440,185 +418,19 @@ export class IamRepository implements OnModuleDestroy {
     return result;
   }
 
-  async upsertIdentityUserShadow(input: IdentityUserShadowInput): Promise<void> {
-    const pool = this.requirePool();
-    await this.ensureSchema();
-
-    await pool.execute(
-      `INSERT INTO identity_users
-        (id, legacy_user_id, username, email, status, source, metadata)
-       VALUES (?, ?, ?, ?, ?, 'legacy-shadow', ?)
-       ON DUPLICATE KEY UPDATE
-         legacy_user_id = VALUES(legacy_user_id),
-         username = CASE
-           WHEN VALUES(status) = 'inactive' AND VALUES(username) IS NULL THEN username
-           ELSE VALUES(username)
-         END,
-         email = CASE
-           WHEN VALUES(status) = 'inactive' AND VALUES(email) IS NULL THEN email
-           ELSE VALUES(email)
-         END,
-         status = VALUES(status),
-         source = VALUES(source),
-         metadata = CASE
-           WHEN VALUES(status) = 'inactive' AND VALUES(username) IS NULL AND VALUES(email) IS NULL THEN metadata
-           ELSE VALUES(metadata)
-         END`,
-      [
-        input.identityUserId,
-        input.legacyUserId,
-        input.username,
-        input.email,
-        input.status,
-        JSON.stringify(input.metadata ?? {})
-      ]
-    );
-
-    await pool.execute(
-      `INSERT INTO identity_subject_maps
-        (identity_user_id, subject_type, subject_id, source, status, metadata)
-       VALUES (?, 'legacy_user', ?, 'legacy-shadow', 'active', ?)
-       ON DUPLICATE KEY UPDATE
-         status = 'active',
-         source = VALUES(source),
-         metadata = VALUES(metadata)`,
-      [
-        input.identityUserId,
-        String(input.legacyUserId),
-        JSON.stringify({
-          legacyUserId: input.legacyUserId,
-          source: "legacy-shadow-reconciliation"
-        })
-      ]
-    );
+  async upsertIdentityUserShadow(input: IdentityUserShadowInput, relations: IdentityShadowRelations = {}): Promise<number> {
+    return this.writeUserShadow({ kind: "account", user: input, relations });
   }
 
   async upsertIdentityUserProfileShadow(input: IdentityUserProfileShadowInput): Promise<void> {
-    const pool = this.requirePool();
-    await this.ensureSchema();
-    const status = input.status ?? "active";
-
-    await pool.execute(
-      `INSERT INTO identity_users
-        (id, legacy_user_id, username, email, status, source, metadata)
-       VALUES (?, ?, ?, NULL, ?, 'legacy-shadow', ?)
-       ON DUPLICATE KEY UPDATE
-         legacy_user_id = VALUES(legacy_user_id),
-         username = COALESCE(VALUES(username), username),
-         status = VALUES(status),
-         source = VALUES(source),
-         metadata = JSON_MERGE_PATCH(COALESCE(metadata, JSON_OBJECT()), VALUES(metadata))`,
-      [input.identityUserId, input.legacyUserId, input.username, status, JSON.stringify(input.metadata ?? {})]
-    );
-
-    await pool.execute(
-      `INSERT INTO identity_subject_maps
-        (identity_user_id, subject_type, subject_id, source, status, metadata)
-       VALUES (?, 'legacy_user', ?, 'legacy-shadow', 'active', ?)
-       ON DUPLICATE KEY UPDATE
-         status = 'active',
-         source = VALUES(source),
-         metadata = VALUES(metadata)`,
-      [
-        input.identityUserId,
-        String(input.legacyUserId),
-        JSON.stringify({
-          legacyUserId: input.legacyUserId,
-          source: "profile-write-dual-write"
-        })
-      ]
-    );
+    await this.writeUserShadow({ kind: "profile", user: input });
   }
 
-  async upsertPluginSubjectMap(input: PluginSubjectMapInput): Promise<void> {
+  private async writeUserShadow(input: IdentityShadowChange) {
     const pool = this.requirePool();
     await this.ensureSchema();
-    const status = input.status ?? "active";
-
-    await pool.execute(
-      `INSERT INTO identity_subject_maps
-        (identity_user_id, subject_type, subject_id, source, status, metadata)
-       VALUES (?, 'plugin_user', ?, 'legacy-shadow', ?, ?)
-       ON DUPLICATE KEY UPDATE
-         status = VALUES(status),
-         source = VALUES(source),
-         metadata = VALUES(metadata)`,
-      [input.identityUserId, `legacy:${input.legacyUserId}`, status, JSON.stringify(input.metadata ?? {})]
-    );
-  }
-
-  async replaceRoleAssignmentsShadow(legacyUserId: number, roles: RoleShadowInput[]): Promise<number> {
-    const pool = this.requirePool();
-    await this.ensureSchema();
-
-    await pool.execute(
-      `UPDATE identity_role_assignments_shadow
-          SET status = 'inactive',
-              observed_at = ?
-        WHERE legacy_user_id = ?
-          AND source = 'legacy-shadow'
-          AND status = 'shadow'`,
-      [new Date(), legacyUserId]
-    );
-
-    let affected = 0;
-    for (const role of roles) {
-      const [result] = await pool.execute<ResultSetHeader>(
-        `INSERT INTO identity_role_assignments_shadow
-          (identity_user_id, legacy_user_id, role_name, source, status, observed_at)
-         VALUES (?, ?, ?, ?, 'shadow', ?)
-         ON DUPLICATE KEY UPDATE
-           identity_user_id = VALUES(identity_user_id),
-           status = 'shadow',
-           observed_at = VALUES(observed_at)`,
-        [role.identityUserId, role.legacyUserId, role.roleName, role.source, new Date()]
-      );
-      affected += result.affectedRows > 0 ? 1 : 0;
-    }
-
-    return affected;
-  }
-
-  async replaceOrganizationMembershipsShadow(legacyUserId: number, organizations: OrganizationShadowInput[]): Promise<number> {
-    const pool = this.requirePool();
-    await this.ensureSchema();
-
-    await pool.execute(
-      `UPDATE identity_organization_memberships_shadow
-          SET status = 'inactive',
-              observed_at = ?
-        WHERE legacy_user_id = ?
-          AND source = 'legacy-shadow'
-          AND status = 'shadow'`,
-      [new Date(), legacyUserId]
-    );
-
-    let affected = 0;
-    for (const organization of organizations) {
-      const [result] = await pool.execute<ResultSetHeader>(
-        `INSERT INTO identity_organization_memberships_shadow
-          (identity_user_id, legacy_user_id, organization_id, organization_role, source, status, observed_at, metadata)
-         VALUES (?, ?, ?, ?, ?, 'shadow', ?, ?)
-         ON DUPLICATE KEY UPDATE
-           identity_user_id = VALUES(identity_user_id),
-           organization_role = VALUES(organization_role),
-           status = 'shadow',
-           observed_at = VALUES(observed_at),
-           metadata = VALUES(metadata)`,
-        [
-          organization.identityUserId,
-          organization.legacyUserId,
-          organization.organizationId,
-          organization.organizationRole,
-          organization.source,
-          new Date(),
-          JSON.stringify(organization.metadata ?? {})
-        ]
-      );
-      affected += result.affectedRows > 0 ? 1 : 0;
-    }
-
-    return affected;
+    return withMysqlTransaction(await pool.getConnection(),
+      connection => writeIdentityShadow(connection, input), { mode: "read-committed" });
   }
 
   async upsertPermissionPolicyCandidate(policy: IamPermissionPolicySnapshot, source = "legacy-import"): Promise<IamPermissionPolicyVersionRow> {

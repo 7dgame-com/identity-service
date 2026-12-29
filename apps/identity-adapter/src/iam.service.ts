@@ -937,70 +937,38 @@ export class IamService implements OnApplicationBootstrap {
     scopes: IamReconciliationScope[],
     progress: { shadowWriteCount: number }
   ): Promise<void> {
+    if (!scopes.some(scope => ["user", "role", "organization", "plugin"].includes(scope))) return;
     for (const user of users) {
-      const identityUserId = identityUserIdForLegacy(user.id);
-
-      if (scopes.some((scope) => ["user", "role", "organization", "plugin"].includes(scope))) {
-        await this.repository.upsertIdentityUserShadow({
-          identityUserId,
-          legacyUserId: user.id,
-          username: user.username,
-          email: user.email,
-          status: normalizeLegacyStatus(user.status),
+      progress.shadowWriteCount += await this.repository.upsertIdentityUserShadow({
+        identityUserId: identityUserIdForLegacy(user.id),
+        legacyUserId: user.id,
+        username: user.username,
+        email: user.email,
+        status: normalizeLegacyStatus(user.status),
+        metadata: sanitizeMetadata({
+          source: "iam-reconciliation",
+          legacyNickname: user.nickname,
+          legacyEmailVerifiedAt: user.emailVerifiedAt,
+          legacyCreatedAt: user.createdAt,
+          legacyUpdatedAt: user.updatedAt,
+          legacyUserInfo: user.userInfo
+        })
+      }, {
+        roles: scopes.includes("role") ? user.roles : undefined,
+        organizations: scopes.includes("organization") ? user.organizations.map(organization => ({
+          organizationId: organization.id,
+          organizationRole: "member",
           metadata: sanitizeMetadata({
-            source: "iam-reconciliation",
-            legacyNickname: user.nickname,
-            legacyEmailVerifiedAt: user.emailVerifiedAt,
-            legacyCreatedAt: user.createdAt,
-            legacyUpdatedAt: user.updatedAt,
-            legacyUserInfo: user.userInfo
+            legacyName: organization.name,
+            legacyTitle: organization.title,
+            legacyCreatedAt: organization.createdAt,
+            legacyUpdatedAt: organization.updatedAt
           })
-        });
-        progress.shadowWriteCount += 1;
-      }
-
-      if (scopes.includes("role")) {
-        progress.shadowWriteCount += await this.repository.replaceRoleAssignmentsShadow(
-          user.id,
-          user.roles.map((roleName) => ({
-            identityUserId,
-            legacyUserId: user.id,
-            roleName,
-            source: "legacy-shadow"
-          }))
-        );
-      }
-
-      if (scopes.includes("organization")) {
-        progress.shadowWriteCount += await this.repository.replaceOrganizationMembershipsShadow(
-          user.id,
-          user.organizations.map((organization) => ({
-            identityUserId,
-            legacyUserId: user.id,
-            organizationId: organization.id,
-            organizationRole: "member",
-            source: "legacy-shadow",
-            metadata: sanitizeMetadata({
-              legacyName: organization.name,
-              legacyTitle: organization.title,
-              legacyCreatedAt: organization.createdAt,
-              legacyUpdatedAt: organization.updatedAt
-            })
-          }))
-        );
-      }
-
-      if (scopes.includes("plugin")) {
-        await this.repository.upsertPluginSubjectMap({
-          identityUserId,
-          legacyUserId: user.id,
-          metadata: sanitizeMetadata({
-            source: "iam-reconciliation",
-            pluginIdentity: "legacy-compatible"
-          })
-        });
-        progress.shadowWriteCount += 1;
-      }
+        })) : undefined,
+        plugin: scopes.includes("plugin") ? {
+          metadata: sanitizeMetadata({ source: "iam-reconciliation", pluginIdentity: "legacy-compatible" })
+        } : undefined
+      });
     }
   }
 
