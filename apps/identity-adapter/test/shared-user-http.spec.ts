@@ -3,6 +3,7 @@ import { type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import mysql from "mysql2/promise";
 import request from "supertest";
+import { listenTestApp } from "./listen-test-app.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../src/app.module.js";
 import { AccountLifecycleOperationRepository } from "../src/account-lifecycle-operation.repository.js";
@@ -44,7 +45,7 @@ async function start(phase: "accounts" | "access" | "off" = "access") {
     .overrideProvider(LegacySessionRevocationService).useValue(legacy)
     .compile();
   app = module.createNestApplication();
-  await app.init();
+  await listenTestApp(app);
   return request(app.getHttpServer());
 }
 

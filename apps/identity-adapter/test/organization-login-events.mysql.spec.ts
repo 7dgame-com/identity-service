@@ -6,6 +6,7 @@ import { Test } from "@nestjs/testing";
 import bcrypt from "bcryptjs";
 import mysql, { type Connection, type RowDataPacket } from "mysql2/promise";
 import request from "supertest";
+import { listenTestApp } from "./listen-test-app.js";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthController } from "../src/auth.controller.js";
 import { PluginUserReadonlyController } from "../src/plugin-user-readonly.controller.js";
@@ -89,7 +90,7 @@ describe.skipIf(!port)("organization login events with MySQL and real HTTP login
       ],
     }).compile();
     app = module.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
     adminToken = jwt.issue((await reader.getUserById(1))!, "test-admin").accessToken;
     studentToken = jwt.issue((await reader.getUserById(2))!, "test-student").accessToken;
     await repository.getUserAudit(2); // Initialize the existing audit schema.

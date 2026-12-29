@@ -2,6 +2,7 @@ import "reflect-metadata";
 import { Test } from "@nestjs/testing";
 import mysql from "mysql2/promise";
 import request from "supertest";
+import { listenTestApp } from "./listen-test-app.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AccountLifecycleOperationInProgressError } from "../src/account-lifecycle-operation.repository.js";
 import { AccountLifecycleService } from "../src/account-lifecycle.service.js";
@@ -60,7 +61,7 @@ describe("internal mini program development registration", () => {
       providers: [{ provide: AccountRegistrationService, useValue: registration }]
     }).compile();
     const app = module.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
     try {
       const client = request(app.getHttpServer());
       const path = "/internal/account/mini-dev-register";

@@ -4,6 +4,7 @@ import { ExecutionContext, INestApplication, UnauthorizedException } from "@nest
 import { APP_GUARD } from "@nestjs/core";
 import { Test } from "@nestjs/testing";
 import request from "supertest";
+import { listenTestApp } from "./listen-test-app.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deviceSnClaims, deviceSnSource } from "../src/device-sn-source.js";
 import { DeviceSnAccessGuard } from "../src/device-sn-access.guard.js";
@@ -187,7 +188,7 @@ describe("device SN HTTP integration", () => {
         { provide: APP_GUARD, useClass: DeviceSnAccessGuard }
       ]
     }).compile();
-    app = module.createNestApplication(); await app.init(); proxy.mockClear();
+    app = module.createNestApplication(); await listenTestApp(app); proxy.mockClear();
   });
   afterEach(async () => { await app?.close(); });
 

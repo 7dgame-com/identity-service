@@ -4,6 +4,7 @@ import { INestApplication, Logger } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import bcrypt from "bcryptjs";
 import request from "supertest";
+import { listenTestApp } from "./listen-test-app.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../src/app.module.js";
 import { AccountEmailRepository } from "../src/account-email.repository.js";
@@ -2361,7 +2362,7 @@ describe("identity-adapter readonly API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -2639,7 +2640,7 @@ describe("identity-adapter OIDC standardization API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -2752,7 +2753,7 @@ describe("identity-adapter OIDC request-host issuer", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -2855,7 +2856,7 @@ describe("identity-adapter OIDC authorization code + PKCE API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -3156,7 +3157,7 @@ describe("identity-adapter IAM readonly API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   }
 
   beforeEach(async () => {
@@ -11329,7 +11330,7 @@ async function createLifecycleTestApp(
   const moduleRef = await builder.compile();
 
   const lifecycleApp = moduleRef.createNestApplication();
-  await lifecycleApp.init();
+  await listenTestApp(lifecycleApp);
 
   return lifecycleApp;
 }
@@ -11359,7 +11360,7 @@ async function createPluginUserReadonlyTestApp(
   const moduleRef = await builder.compile();
 
   const pluginUserApp = moduleRef.createNestApplication();
-  await pluginUserApp.init();
+  await listenTestApp(pluginUserApp);
 
   return pluginUserApp;
 }
@@ -11380,7 +11381,7 @@ async function createInvitationDiagnosticsTestApp(
     .compile();
 
   const diagnosticsApp = moduleRef.createNestApplication();
-  await diagnosticsApp.init();
+  await listenTestApp(diagnosticsApp);
 
   return diagnosticsApp;
 }
@@ -11404,7 +11405,7 @@ async function createNativeRegisterTestApp(
     .compile();
 
   const nativeRegisterApp = moduleRef.createNestApplication();
-  await nativeRegisterApp.init();
+  await listenTestApp(nativeRegisterApp);
 
   return nativeRegisterApp;
 }
@@ -11431,7 +11432,7 @@ async function createNativePasswordTestApp(
     .compile();
 
   const nativePasswordApp = moduleRef.createNestApplication();
-  await nativePasswordApp.init();
+  await listenTestApp(nativePasswordApp);
 
   return nativePasswordApp;
 }
@@ -11464,7 +11465,7 @@ async function createNativePasswordResetTestApp(
     .compile();
 
   const nativePasswordResetApp = moduleRef.createNestApplication();
-  await nativePasswordResetApp.init();
+  await listenTestApp(nativePasswordResetApp);
 
   return nativePasswordResetApp;
 }
@@ -11494,7 +11495,7 @@ async function createNativeEmailTestApp(
     .compile();
 
   const nativeEmailApp = moduleRef.createNestApplication();
-  await nativeEmailApp.init();
+  await listenTestApp(nativeEmailApp);
 
   return nativeEmailApp;
 }
@@ -11534,7 +11535,7 @@ async function createNativeInvitationManagementTestApp(
     .compile();
 
   const nativeInvitationApp = moduleRef.createNestApplication();
-  await nativeInvitationApp.init();
+  await listenTestApp(nativeInvitationApp);
 
   return nativeInvitationApp;
 }
@@ -11580,7 +11581,7 @@ describe("identity-adapter token issuance API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -11748,7 +11749,7 @@ describe("identity-adapter login audit API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   });
 
   afterEach(async () => {
@@ -11938,7 +11939,7 @@ describe("identity-adapter usage billing shadow API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   }
 
   afterEach(async () => {
@@ -12110,7 +12111,7 @@ describe("identity-adapter IAM reconciliation API", () => {
       .compile();
 
     app = moduleRef.createNestApplication();
-    await app.init();
+    await listenTestApp(app);
   }
 
   afterEach(async () => {

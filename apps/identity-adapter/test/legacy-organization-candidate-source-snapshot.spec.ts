@@ -44,6 +44,28 @@ describe("Legacy organization candidate source snapshot", () => {
     expect(fixture.connection.destroy).not.toHaveBeenCalled();
   });
 
+  it.each(["isolation", "start"])("discards the connection if %s acknowledgement is lost", async step => {
+    const fixture = snapshotFixture();
+    const failure = new Error("acknowledgement lost");
+    if (step === "start") fixture.connection.query.mockResolvedValueOnce([[], []]);
+    fixture.connection.query.mockRejectedValueOnce(failure);
+
+    await expect(fixture.reader.readOrganizationCandidateSourceSnapshot()).rejects.toBe(failure);
+    expect(fixture.connection.query).toHaveBeenCalledTimes(step === "start" ? 2 : 1);
+    expect(fixture.connection.destroy).toHaveBeenCalledOnce();
+    expect(fixture.connection.release).not.toHaveBeenCalled();
+  });
+
+  it("does not return a failed read connection when rollback also fails", async () => {
+    const fixture = snapshotFixture({ userRows: [], rollbackFails: true });
+    await expect(fixture.reader.readOrganizationCandidateSourceSnapshot()).rejects.toThrow(
+      "Legacy organization source snapshot rollback failed."
+    );
+    expect(fixture.connection.query).toHaveBeenLastCalledWith("ROLLBACK");
+    expect(fixture.connection.destroy).toHaveBeenCalledOnce();
+    expect(fixture.connection.release).not.toHaveBeenCalled();
+  });
+
   it("rejects an incomplete source relation and rolls back without publishing a snapshot", async () => {
     const fixture = snapshotFixture({
       roleRows: [{ legacyUserId: 999, role: "root" }]

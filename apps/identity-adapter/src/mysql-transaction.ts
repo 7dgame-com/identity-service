@@ -16,8 +16,7 @@ export async function withMysqlTransaction<T>(
   let rollbackOnError = false;
   try {
     if (mode === "snapshot") {
-      await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+      await startSnapshot(connection);
     } else {
       if (mode === "read-committed") await connection.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
       await connection.beginTransaction();
@@ -42,6 +41,37 @@ export async function withMysqlTransaction<T>(
       }
     }
     throw error;
+  } finally {
+    if (reusable) connection.release();
+    else connection.destroy();
+  }
+}
+
+async function startSnapshot(connection: PoolConnection): Promise<void> {
+  await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
+}
+
+// Candidate reads require a confirmed rollback even on success. A failed
+// start can leave an active snapshot if the driver lost the reply.
+export async function withRollbackOnlySnapshot<T>(
+  connection: PoolConnection,
+  read: (connection: PoolConnection) => Promise<T>,
+  rollbackFailure: string
+): Promise<T> {
+  let reusable = false;
+  try {
+    await startSnapshot(connection);
+    try {
+      return await read(connection);
+    } finally {
+      try {
+        await connection.query("ROLLBACK");
+        reusable = true;
+      } catch {
+        throw new Error(rollbackFailure);
+      }
+    }
   } finally {
     if (reusable) connection.release();
     else connection.destroy();

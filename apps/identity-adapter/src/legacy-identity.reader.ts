@@ -4,7 +4,7 @@ import { Injectable, OnModuleDestroy, ServiceUnavailableException, UnauthorizedE
 import mysql, { Pool, RowDataPacket } from "mysql2/promise";
 import { loadConfig } from "./config.js";
 import { mysqlServerKey } from "./mysql-server-key.js";
-import { withMysqlTransaction } from "./mysql-transaction.js";
+import { withMysqlTransaction, withRollbackOnlySnapshot } from "./mysql-transaction.js";
 import { assertReadonlySql } from "./readonly-write.guard.js";
 
 export interface LegacyRole {
@@ -339,12 +339,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       });
     }
 
-    const connection = await this.pool.getConnection();
-    let transactionStarted = false;
-    try {
-      await connection.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-      await connection.query("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY");
-      transactionStarted = true;
+    return withRollbackOnlySnapshot(await this.pool.getConnection(), async connection => {
       const [userRows] = await connection.query<RowDataPacket[]>(
         "SELECT id, username, status FROM user ORDER BY id ASC LIMIT 5001"
       );
@@ -420,19 +415,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
         contract: LEGACY_ORGANIZATION_CANDIDATE_SOURCE_SNAPSHOT_CONTRACT,
         users: Object.freeze(users)
       });
-    } finally {
-      let rollbackError: Error | null = null;
-      if (transactionStarted) {
-        try {
-          await connection.query("ROLLBACK");
-        } catch {
-          connection.destroy();
-          rollbackError = new Error("Legacy organization source snapshot rollback failed.");
-        }
-      }
-      if (!rollbackError) connection.release();
-      if (rollbackError) throw rollbackError;
-    }
+    }, "Legacy organization source snapshot rollback failed.");
   }
 
   async listManagedUsers(input: LegacyManagedUserListInput): Promise<LegacyManagedUserListResult> {
