@@ -11,6 +11,7 @@ import { directRoles, directRolesByUser } from "./legacy-role-assignments.js";
 import { sharedAction, type TargetAction, type OrganizationOperation } from "./shared-user-actions.js";
 import { assignedRoles, campusRole, highestLevel, roleChangeRestriction, roleLevels, targetRestriction } from "./shared-user-role-policy.js";
 import { addMemberships, replaceMemberships } from "./shared-user-memberships.js";
+import { AccountConflict, usernameExists, writeAccountRow } from "./shared-user-account-write.js";
 import { lockProfile } from "./shared-user-avatars.js";
 import { deleteLockedAccount } from "./shared-user-deletion.js";
 import { validNickname } from "./shared-user-nickname.js";
@@ -52,13 +53,15 @@ function duplicate(error: unknown) {
 
 // The enclosing request owns the transaction. A database deadlock may already
 // have rolled it back; do not swallow a failed ROLLBACK TO SAVEPOINT.
-async function oneRow<T>(conn: PoolConnection, run: () => Promise<T>): Promise<T | undefined> {
+type RowOutcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+async function oneRow<T>(conn: PoolConnection, run: () => Promise<T>): Promise<RowOutcome<T>> {
   await conn.query("SAVEPOINT shared_user_row");
-  let result: T | undefined;
+  let result: RowOutcome<T>;
   try {
-    result = await run();
-  } catch {
+    result = { ok: true, value: await run() };
+  } catch (error) {
     await conn.query("ROLLBACK TO SAVEPOINT shared_user_row");
+    result = { ok: false, error };
   }
   await conn.query("RELEASE SAVEPOINT shared_user_row");
   return result;
@@ -152,7 +155,7 @@ async function grantRoles(conn: PoolConnection, id: number, role: string, curren
 
 async function insertAccount(conn: PoolConnection, body: Body, username: string, role: string, ids: number[]) {
   const time = now();
-  const { insertId: id } = await write(conn, "INSERT INTO user SET ?", {
+  const { insertId: id } = await writeAccountRow(conn, {
     username, nickname: optional(body.nickname), email: optional(body.email), password_hash: await hashLegacyPassword(str(body.password)),
     auth_key: randomBytes(24).toString("base64url"), status: Number(body.status ?? 10), created_at: time, updated_at: time
   });
@@ -175,18 +178,13 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     const errors = passwordErrors(body.password, { username, email: optional(body.email) });
     if (errors.length) return failure(400, 4003, "密码不符合要求", { errors });
     if (!await accepts.username(username)) return invalid("用户名无效");
-    if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) return failure(409, 4002, "用户名已存在");
+    if (await usernameExists(conn, username)) return failure(409, 4002, "用户名已存在");
     if (!await accepts.nickname(optional(body.nickname))) return invalid("昵称无效");
     if (!await accepts.email(optional(body.email))) return invalid("邮箱无效");
-    try {
-      const id = await insertAccount(conn, body, username, "user", ids);
-      const user = await lockUser(conn, id);
-      if (!user) throw new Error("Cannot read new account");
-      return success({ code: 0, data: await managed(conn, user, ["user"]) });
-    } catch (error) {
-      if (duplicate(error)) return failure(409, 4002, "用户名或邮箱已存在");
-      throw error;
-    }
+    const id = await insertAccount(conn, body, username, "user", ids);
+    const user = await lockUser(conn, id);
+    if (!user) throw new Error("Cannot read new account");
+    return success({ code: 0, data: await managed(conn, user, ["user"]) });
   }
   if (!Array.isArray(body.users) || !body.users.length || body.users.length > 100) return invalid("用户数组长度必须在 1-100 之间");
   let created = 0;
@@ -203,15 +201,16 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     else if (!roleLevels.has(role) || role === "root") reject("角色无效或不允许分配 root");
     else if (roleLevels.get(role)! > highestLevel(roles)) reject("不能分配高于自身的角色");
     else if (!await accepts.username(username)) reject("用户名无效");
-    else if ((await rows(conn, "SELECT id FROM user WHERE username=?", username)).length) reject("用户名已存在");
+    else if (await usernameExists(conn, username)) reject("用户名已存在");
     else if (!await accepts.nickname(optional(entry.nickname))) reject("昵称无效");
     else if (!await accepts.email(optional(entry.email))) reject("邮箱无效");
     else {
-      const id = await oneRow(conn, () => insertAccount(conn, entry, username, role, ids));
-      if (!id) reject("创建用户失败");
-      else {
+      const row = await oneRow(conn, () => insertAccount(conn, entry, username, role, ids));
+      if (!row.ok) {
+        reject(row.error instanceof AccountConflict && row.error.field === "username" ? "用户名已存在" : "创建用户失败");
+      } else {
         created++;
-        results.push({ index, username, success: true, id });
+        results.push({ index, username, success: true, id: row.value });
       }
     }
   }
@@ -247,7 +246,7 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
   if (!await accepts.email(changes.email)) return invalid("邮箱无效");
   if (Object.keys(changes).length) {
     changes.updated_at = now();
-    await write(conn, "UPDATE user SET ? WHERE id=?", changes, target.id);
+    await writeAccountRow(conn, changes, target.id);
     await ensureProfile(conn, target.id);
   }
   if (ids !== null) await replaceMemberships(conn, target.id, ids);
@@ -435,10 +434,9 @@ async function campusPassword(ctx: Context): Promise<Result> {
     const updated = await oneRow(conn, async () => {
       await write(conn, "UPDATE user SET password_hash=?,updated_at=? WHERE id=?", await hashLegacyPassword(password), now(), user.id);
       await ensureProfile(conn, user.id);
-      return true;
     });
-    if (updated) changed.push(user.id);
-    results.push({ ...result, success: !!updated, message: updated ? "密码已更新" : "密码更新失败" });
+    if (updated.ok) changed.push(user.id);
+    results.push({ ...result, success: updated.ok, message: updated.ok ? "密码已更新" : "密码更新失败" });
   }
   return success({ code: 0, message: "ok", data: {
     success_count: changed.length, failed_count: results.length - changed.length,
@@ -478,7 +476,14 @@ export async function executeSharedCommand(conn: PoolConnection, req: Command): 
       case "target": return await modifyTarget(ctx, command);
     }
   } catch (error) {
-    if (duplicate(error)) return failure(409, 4002, "用户名或邮箱已存在");
+    if (error instanceof AccountConflict) {
+      return failure(409, 4002, error.field === "username" ? "用户名已存在" : "用户名或邮箱已存在");
+    }
+    if (duplicate(error)) {
+      const command = sharedAction(action);
+      if (command?.kind === "createAccounts") return failure(500, 5000, "创建用户失败");
+      if (command?.kind === "target" && command.operation === "update") return failure(500, 5000, "更新用户失败");
+    }
     return failure(500, 5000, "用户管理操作失败");
   }
 }

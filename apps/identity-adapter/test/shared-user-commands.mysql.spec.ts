@@ -257,6 +257,75 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     ]);
   });
 
+  it("reports a concurrent username winner after a stale preflight, including in a batch", async () => {
+    const row = { username: "LEARNER", password, role: "user" };
+    for (const batch of [false, true]) {
+      let first = true;
+      const racing = { async query(sql: string, args: unknown[]) {
+        if (first && sql.includes("FROM user WHERE username=?")) {
+          first = false;
+          return [[]];
+        }
+        return conn.query(sql, args);
+      } } as unknown as PoolConnection;
+      const result = await executeSharedCommand(racing, {
+        actorId: 2, action: plugin + (batch ? "batch-create-users" : "create-user"),
+        body: batch ? { users: [row] } : row, params: {}, device: false
+      });
+      expect(first).toBe(false);
+      if (batch) {
+        expect(result).toMatchObject({ status: 400, body: { code: 4003, data: { results: [
+          { index: 0, success: false, error: "用户名已存在" }
+        ] } } });
+      } else {
+        expect(result).toEqual({ status: 409, body: { code: 4002, message: "用户名已存在" } });
+      }
+    }
+    expect(await read("SELECT id FROM user WHERE username='learner'")).toEqual([{ id: 4 }]);
+  });
+
+  it("only reports a duplicate email when the submitted address belongs to another account", async () => {
+    await conn.query("UPDATE user SET email='held@example.invalid' WHERE id=5");
+    expect(await command(plugin + "update-user", 2, { id: 4, email: "HELD@example.invalid" })).toEqual({
+      status: 409, body: { code: 4002, message: "用户名或邮箱已存在" }
+    });
+    expect(await read("SELECT email FROM user WHERE id=4")).toEqual([{ email: null }]);
+  });
+
+  it("does not report profile or unrelated index errors as account conflicts", async () => {
+    for (const stage of ["INSERT INTO user_info", "UPDATE user SET ?"]) {
+      const broken = { async query(sql: string, args: unknown[]) {
+        if (sql.startsWith(stage)) throw Object.assign(new Error("private index details"), { errno: 1062 });
+        return conn.query(sql, args);
+      } } as unknown as PoolConnection;
+      const adding = stage.startsWith("INSERT");
+      const result = await executeSharedCommand(broken, {
+        actorId: 2, action: plugin + (adding ? "create-user" : "update-user"),
+        body: adding ? { username: "new-name", password } : { id: 4, nickname: "changed" },
+        params: {}, device: false
+      });
+      expect(result).toEqual({ status: 500, body: { code: 5000, message: adding ? "创建用户失败" : "更新用户失败" } });
+    }
+  });
+
+  it("stops a batch if a failed savepoint cannot be rolled back", async () => {
+    let attempts = 0;
+    const broken = { async query(sql: string, args: unknown[]) {
+      if (sql.startsWith("INSERT INTO user SET")) {
+        attempts++;
+        throw Object.assign(new Error("deadlock"), { errno: 1213 });
+      }
+      if (sql.startsWith("ROLLBACK TO SAVEPOINT")) throw Object.assign(new Error("savepoint lost"), { errno: 1305 });
+      return conn.query(sql, args);
+    } } as unknown as PoolConnection;
+    const users = ["first-row", "second-row"].map(username => ({ username, role: "user", password }));
+    const result = await executeSharedCommand(broken, {
+      actorId: 2, action: plugin + "batch-create-users", body: { users }, params: {}, device: false
+    });
+    expect(result).toEqual({ status: 500, body: { code: 5000, message: "用户管理操作失败" } });
+    expect(attempts).toBe(1);
+  });
+
   it("keeps role memberships and permissions on the same snapshot during reconciliation", async () => {
     const reader = new LegacyIdentityReader();
     try {
