@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
+import { managedUserPool } from "./managed-user-pool.js";
 
 function fixture(ids: number[], options: { organizations?: boolean; phase?: string; fail?: boolean; missing?: number } = {}) {
   const calls: string[] = [];
@@ -31,10 +32,11 @@ function fixture(ids: number[], options: { organizations?: boolean; phase?: stri
       return [[{ userId: 2, id: 8, name: "test", title: "A", createdAt: 123, updatedAt: null }]];
     }
   };
+  const snapshot = managedUserPool(pool.query);
   const reader = Object.assign(Object.create(LegacyIdentityReader.prototype), {
-    pool, config: { sharedWritePhase: options.phase ?? "access" }
+    pool: snapshot.pool, config: { sharedWritePhase: options.phase ?? "access" }
   }) as LegacyIdentityReader;
-  return { reader, calls };
+  return { reader, calls, ...snapshot };
 }
 
 describe("legacy profile reconciliation reads", () => {
@@ -72,6 +74,13 @@ describe("legacy profile reconciliation reads", () => {
 });
 
 describe("legacy user list batch reads", () => {
+  it("rolls the managed page back if a relation read fails", async () => {
+    const { reader, events, pool } = fixture([1, 2], { fail: true });
+    await expect(reader.listManagedUsers({ page: 1, pageSize: 20 })).rejects.toThrow("fixture membership failure");
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(events.slice(-2)).toEqual(["rollback", "release"]);
+  });
+
   it.each([1, 20, 100])("keeps the requested order and association boundaries for a %i-user page", async size => {
     const ids = Array.from({ length: size }, (_, i) => size - i);
     const { reader, calls } = fixture(ids);

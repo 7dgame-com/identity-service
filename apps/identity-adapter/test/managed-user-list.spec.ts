@@ -1,22 +1,32 @@
 import { describe, expect, it } from "vitest";
 import { IamRepository } from "../src/iam.repository.js";
 import { LegacyIdentityReader } from "../src/legacy-identity.reader.js";
+import { managedUserPool } from "./managed-user-pool.js";
 
 function fixture(source: "legacy" | "identity", total = 47) {
   const queries: { sql: string; values: unknown[] }[] = [];
-  const pool = {
-    async query(sql: string, values: unknown[]) {
-      if (sql.startsWith("SHOW TABLES")) return [[{}]];
-      queries.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
-      return [sql.includes("COUNT(*)") ? [{ total: String(total) }] : []];
-    }
-  };
+  const { pool, events } = managedUserPool(async (sql, values) => {
+    if (sql.startsWith("SHOW TABLES")) return [[{}]];
+    queries.push({ sql: sql.replace(/\s+/g, " ").trim(), values });
+    return [sql.includes("COUNT(*)") ? [{ total: String(total) }] : []];
+  });
   const prototype = source === "legacy" ? LegacyIdentityReader.prototype : IamRepository.prototype;
   const reader: LegacyIdentityReader | IamRepository = Object.assign(Object.create(prototype), { pool });
-  return { reader, queries };
+  return { reader, queries, pool, events };
 }
 
 describe.each(["legacy", "identity"] as const)("%s managed user list", (source) => {
+  it("counts and selects the page on one read-only connection", async () => {
+    const { reader, pool, events } = fixture(source);
+    await reader.listManagedUsers({ page: 1, pageSize: 20 });
+    expect(pool.getConnection).toHaveBeenCalledTimes(1);
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(events).toEqual([
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+      ...Array(source === "identity" ? 3 : 2).fill("read"), "commit", "release"
+    ]);
+  });
+
   it("breaks ties by public ID in the same direction and preserves the source's sort mapping", async () => {
     const id = source === "legacy" ? "u.id" : "legacy_user_id";
     for (const order of ["asc", "desc"] as const) {

@@ -452,6 +452,10 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       };
     }
 
+    return this.withLegacySnapshot(read => this.readManagedPage(input, read));
+  }
+
+  private async readManagedPage(input: LegacyManagedUserListInput, read: ReadRows): Promise<LegacyManagedUserListResult> {
     const where: string[] = [];
     const params: unknown[] = [];
 
@@ -466,7 +470,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     }
 
     const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
-    const totalRows = await this.query<RowDataPacket[]>(
+    const totalRows = await read(
       `SELECT COUNT(*) AS total
          FROM user u
         ${whereSql}`,
@@ -477,7 +481,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     const { page, pageSize, totalPages } = pagination;
     if (page > totalPages) return { users: [], ...pagination };
     const offset = (page - 1) * pageSize;
-    const rows = await this.query<RowDataPacket[]>(
+    const rows = await read(
       `SELECT u.id
          FROM user u
          ${whereSql}
@@ -486,7 +490,7 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       params
     );
 
-    return { users: await this.readUserList(rows.map(row => Number(row.id))), ...pagination };
+    return { users: await this.readUserList(rows.map(row => Number(row.id)), read), ...pagination };
   }
 
   async listRoles(): Promise<LegacyRole[]> {

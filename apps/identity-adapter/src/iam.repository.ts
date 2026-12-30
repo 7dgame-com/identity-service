@@ -318,11 +318,13 @@ export class IamRepository implements OnModuleDestroy {
   }
 
   async listManagedUsers(input: IdentityManagedUserListInput): Promise<IdentityManagedUserListResult> {
-    return this.findManagedUsers(input, this.pool);
+    if (!this.pool) return this.findManagedUsers(input, null);
+    return withMysqlTransaction(await this.pool.getConnection(),
+      connection => this.findManagedUsers(input, connection), { mode: "snapshot" });
   }
 
   private async findManagedUsers(
-    input: IdentityManagedUserListInput, connection: PoolConnection | Pool | null
+    input: IdentityManagedUserListInput, connection: PoolConnection | null
   ): Promise<IdentityManagedUserListResult> {
     if (!(await this.tableExists("identity_users", connection))) {
       return {
