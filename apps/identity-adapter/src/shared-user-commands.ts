@@ -15,7 +15,7 @@ import { AccountConflict, usernameExists, writeAccountRow } from "./shared-user-
 import { lockProfile } from "./shared-user-avatars.js";
 import { deleteLockedAccount } from "./shared-user-deletion.js";
 import { validNickname } from "./shared-user-nickname.js";
-import { accountTextValidator, organizationTitleErrors } from "./shared-user-text.js";
+import { accountTextValidator, managedContacts, optionalAccountText, organizationTitleErrors } from "./shared-user-text.js";
 import { validStatus } from "./shared-user-status.js";
 import { idOf, parseCampusSelection, selectCampusTargets, sortedIds, type CampusCandidate } from "./shared-user-selection.js";
 
@@ -28,7 +28,6 @@ type Fields = Record<string, string | number | null>;
 type Context = Command & { conn: PoolConnection; actor: SharedUserRow; roles: string[] };
 const now = () => Math.floor(Date.now() / 1000);
 const str = (value: unknown) => typeof value === "string" ? value : "";
-const optional = (value: unknown) => str(value).trim() || null;
 
 const success = (body: unknown, revokeUserIds?: number[]): Result =>
   revokeUserIds?.length ? { status: 200, body, revokeUserIds } : { status: 200, body };
@@ -153,10 +152,10 @@ async function grantRoles(conn: PoolConnection, id: number, role: string, curren
   return count;
 }
 
-async function insertAccount(conn: PoolConnection, body: Body, username: string, role: string, ids: number[]) {
+async function insertAccount(conn: PoolConnection, body: Body, account: Fields, role: string, ids: number[]) {
   const time = now();
   const { insertId: id } = await writeAccountRow(conn, {
-    username, nickname: optional(body.nickname), email: optional(body.email), password_hash: await hashLegacyPassword(str(body.password)),
+    ...account, password_hash: await hashLegacyPassword(str(body.password)),
     auth_key: randomBytes(24).toString("base64url"), status: Number(body.status ?? 10), created_at: time, updated_at: time
   });
   if (await hasExistingAccountData(conn, id)) throw new Error("Existing account data found");
@@ -175,13 +174,13 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     const username = str(body.username);
     if (!username || !str(body.password)) return invalid("用户名和密码不能为空");
     if (!validStatus(body.status)) return invalid("账号状态无效");
-    const errors = passwordErrors(body.password, { username, email: optional(body.email) });
+    const errors = passwordErrors(body.password, { username, email: optionalAccountText(body.email) });
     if (errors.length) return failure(400, 4003, "密码不符合要求", { errors });
     if (!await accepts.username(username)) return invalid("用户名无效");
     if (await usernameExists(conn, username)) return failure(409, 4002, "用户名已存在");
-    if (!await accepts.nickname(optional(body.nickname))) return invalid("昵称无效");
-    if (!await accepts.email(optional(body.email))) return invalid("邮箱无效");
-    const id = await insertAccount(conn, body, username, "user", ids);
+    const contacts = await managedContacts(accepts, body);
+    if ("error" in contacts) return invalid(contacts.error);
+    const id = await insertAccount(conn, body, { username, ...contacts.fields }, "user", ids);
     const user = await lockUser(conn, id);
     if (!user) throw new Error("Cannot read new account");
     return success({ code: 0, data: await managed(conn, user, ["user"]) });
@@ -194,7 +193,7 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     const username = str(entry.username).trim();
     const role = str(entry.role);
     const reject = (error: string) => results.push({ index, username, success: false, error });
-    const errors = passwordErrors(entry.password, { username, email: optional(entry.email) });
+    const errors = passwordErrors(entry.password, { username, email: optionalAccountText(entry.email) });
     if (!username || [...username].length > 64) reject("用户名不能为空且不超过64字符");
     else if (errors.length) reject(errors.join("；"));
     else if (!validStatus(entry.status)) reject("账号状态无效");
@@ -202,10 +201,14 @@ async function createAccounts(ctx: Context, batch: boolean): Promise<Result> {
     else if (roleLevels.get(role)! > highestLevel(roles)) reject("不能分配高于自身的角色");
     else if (!await accepts.username(username)) reject("用户名无效");
     else if (await usernameExists(conn, username)) reject("用户名已存在");
-    else if (!await accepts.nickname(optional(entry.nickname))) reject("昵称无效");
-    else if (!await accepts.email(optional(entry.email))) reject("邮箱无效");
     else {
-      const row = await oneRow(conn, () => insertAccount(conn, entry, username, role, ids));
+      const contacts = await managedContacts(accepts, entry);
+      if ("error" in contacts) {
+        reject(contacts.error);
+        continue;
+      }
+      const account = { username, ...contacts.fields };
+      const row = await oneRow(conn, () => insertAccount(conn, entry, account, role, ids));
       if (!row.ok) {
         reject(row.error instanceof AccountConflict && row.error.field === "username" ? "用户名已存在" : "创建用户失败");
       } else {
@@ -230,20 +233,16 @@ async function updateAccount(ctx: Context, target: SharedUserRow, roles: string[
   const changes: Fields = {};
   if (body.password) {
     const errors = passwordErrors(body.password, {
-      username: target.username, email: target.email, newEmail: optional(body.email)
+      username: target.username, email: target.email, newEmail: optionalAccountText(body.email)
     });
     if (errors.length) return failure(400, 4003, "密码不符合要求", { errors });
-    changes.password_hash = await hashLegacyPassword(str(body.password));
   }
-  for (const key of ["nickname", "email", "status"] as const) {
-    if (!Object.hasOwn(body, key)) continue;
-    const value = key === "status" ? Number(body.status) : optional(body[key]);
-    if (value !== target[key]) changes[key] = value;
-  }
+  const contacts = await managedContacts(accountTextValidator(conn), body, target);
+  if ("error" in contacts) return invalid(contacts.error);
+  Object.assign(changes, contacts.fields);
+  if (body.password) changes.password_hash = await hashLegacyPassword(str(body.password));
+  if (Object.hasOwn(body, "status") && Number(body.status) !== target.status) changes.status = Number(body.status);
   if ("email" in changes) changes.email_verified_at = null;
-  const accepts = accountTextValidator(conn);
-  if (!await accepts.nickname(changes.nickname)) return invalid("昵称无效");
-  if (!await accepts.email(changes.email)) return invalid("邮箱无效");
   if (Object.keys(changes).length) {
     changes.updated_at = now();
     await writeAccountRow(conn, changes, target.id);
@@ -320,8 +319,8 @@ async function modifyTarget(ctx: Context, action: TargetAction): Promise<Result>
   }
   if (!legacy) return updateAccount(ctx, target, roles);
   if (!Object.hasOwn(body, "nickname")) return httpError(400, "缺乏 nickname 数据");
-  const nickname = optional(body.nickname);
-  if (!await validNickname(conn, nickname)) return httpError(400, "用户资料无效");
+  const nickname = optionalAccountText(body.nickname);
+  if (nickname === undefined || !await validNickname(conn, nickname)) return httpError(400, "用户资料无效");
   await write(conn, "UPDATE user SET nickname=? WHERE id=?", nickname, id);
   await ensureProfile(conn, id);
   return success({ success: true, data: { id, username: target.username, nickname, organizations: await organizations(conn, id) } });

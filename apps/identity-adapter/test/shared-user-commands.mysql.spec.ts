@@ -221,6 +221,40 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     expect(await read("SELECT nickname FROM user WHERE username IN ('invalid-name','valid-name','other-invalid')")).toEqual([{ nickname: "🚲" }]);
   });
 
+  it("keeps verification for a normalized match with a legacy padded email", async () => {
+    const email = " learner@example.invalid  ";
+    await conn.query("UPDATE user SET email=?,email_verified_at=77 WHERE id=4", [email]);
+    const action = plugin + "update-user";
+    expect(await command(action, 2, { id: 4, email: email.trim(), nickname: "new" })).toMatchObject({ status: 200 });
+    expect(await read("SELECT email,email_verified_at,nickname FROM user WHERE id=4")).toEqual([
+      { email, email_verified_at: 77, nickname: "new" }
+    ]);
+    expect((await command(action, 2, { id: 4, email: null })).status).toBe(200);
+    expect(await read("SELECT email,email_verified_at FROM user WHERE id=4")).toEqual([{ email: null, email_verified_at: null }]);
+  });
+
+  it("rejects non-text contacts before a create, update or legacy personal edit", async () => {
+    const state = "SELECT nickname,email,email_verified_at,status FROM user WHERE id=4";
+    const before = await read(state);
+    for (const value of [0, false, [], { title: "invalid" }]) {
+      expect(await command(plugin + "update-user", 2, { id: 4, email: value, status: 0 })).toMatchObject({
+        status: 400, body: { code: 4001, message: "邮箱无效" }
+      });
+      expect(await command(plugin + "create-user", 2, { username: "invalid-contact", nickname: value, password })).toMatchObject({
+        status: 400, body: { code: 4001, message: "昵称无效" }
+      });
+      expect(await command("v1/person/update", 1, { nickname: value }, { id: "4" })).toMatchObject({
+        status: 400, body: { message: "用户资料无效" }
+      });
+      const entry = { username: "invalid-contact", email: value, password, role: "user" };
+      expect(await command(plugin + "batch-create-users", 2, { users: [entry] })).toMatchObject({
+        status: 400, body: { code: 4003, data: { results: [{ success: false, error: "邮箱无效" }] } }
+      });
+    }
+    expect(await read(state)).toEqual(before);
+    expect(await read("SELECT id FROM user WHERE username='invalid-contact'")).toEqual([]);
+  });
+
   it("rejects damaged usernames and emails without changing an existing account", async () => {
     const fields = "SELECT username,nickname,email,email_verified_at,status,updated_at FROM user WHERE id=4";
     await conn.query("UPDATE user SET email='kept@example.invalid',email_verified_at=42 WHERE id=4");

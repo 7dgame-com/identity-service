@@ -38,6 +38,32 @@ export function accountTextValidator(conn: PoolConnection) {
   return { username: accepts("username"), nickname: accepts("nickname"), email: accepts("email") };
 }
 
+// Null means clear. Undefined signals an invalid supplied type.
+export function optionalAccountText(value: unknown): string | null | undefined {
+  if (value == null) return null;
+  if (typeof value === "string") return value.trim() || null;
+}
+
+type ContactFields = Partial<Record<"nickname" | "email", string | null>>;
+
+export async function managedContacts(
+  accepts: ReturnType<typeof accountTextValidator>, body: Record<string, unknown>, current?: ContactFields
+): Promise<{ fields: ContactFields } | { error: string }> {
+  const fields: ContactFields = {};
+  for (const key of ["nickname", "email"] as const) {
+    if (current && !Object.hasOwn(body, key)) continue;
+    const value = optionalAccountText(body[key]);
+    const error = key === "email" ? "邮箱无效" : "昵称无效";
+    if (value === undefined) return { error };
+    if (current && value === current[key]) continue;
+    // A normalized match keeps both the original address and its verification.
+    if (current && key === "email" && value && value === optionalAccountText(current.email)) continue;
+    if (!await accepts[key](value)) return { error };
+    fields[key] = value;
+  }
+  return { fields };
+}
+
 export async function organizationTitleErrors(conn: PoolConnection, title: string): Promise<Record<string, string[]>> {
   const issue = title ? await textColumnValidator(conn, "title")(title) : "不能为空。";
   return issue ? { title: ["Title" + issue] } : {};
