@@ -286,19 +286,12 @@ export class AccountEmailService {
   }
 
   private async cooldown(user: EmailUserProfile, originalUrl: string | undefined) {
-    const email = normalizeEmail(getQueryParam(originalUrl, "email") ?? user.email ?? "");
-    if (!email) {
-      throw validationError({
-        email: ["邮箱地址不能为空"]
-      });
-    }
-    const parsedEmail = z.string().email().safeParse(email);
+    const parsedEmail = emailField.safeParse(getQueryParam(originalUrl, "email") ?? user.email ?? "");
     if (!parsedEmail.success) {
-      throw validationError({
-        email: ["邮箱格式不正确"]
-      });
+      throw validationError({ email: parsedEmail.error.issues.map(issue => issue.message) });
     }
 
+    const email = normalizeEmail(parsedEmail.data);
     const cooldown = await this.challenges.getCooldown(email);
     return {
       success: true,

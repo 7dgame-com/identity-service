@@ -164,6 +164,29 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared accou
     expect(mail).not.toHaveBeenCalled();
   });
 
+  it("validates relay addresses before creating a challenge or reporting a cooldown", async () => {
+    const email = "a".repeat(65) + "@relay.invalid";
+    const invalid = { status: 400, response: { error: { details: { email: ["邮箱格式不正确"] } } } };
+    await expect(call(7, "email/cooldown", {}, "?email=" + email)).rejects.toMatchObject(invalid);
+    // U+212A lowercases to ASCII k. Validate the supplied address first.
+    await expect(call(7, "email/cooldown", {}, "?email=" + encodeURIComponent("\u212A@relay.invalid")))
+      .rejects.toMatchObject(invalid);
+    await expect(call(7, "email/send-verification", { email })).rejects.toMatchObject(invalid);
+    await expect(call(null, "password/request-reset", { email })).rejects.toMatchObject(invalid);
+    expect(mail).not.toHaveBeenCalled();
+    const [rows] = await db.execute("SELECT id FROM email_verification_challenges WHERE email=?", [email]);
+    expect(rows).toEqual([]);
+  });
+
+  it("allows relay punctuation in both a send and a cooldown lookup", async () => {
+    const email = "saved%name@example.invalid";
+    await expect(call(7, "email/send-verification", { email })).resolves.toMatchObject({ status: 200 });
+    expect(mail).toHaveBeenCalledTimes(1);
+    await expect(call(7, "email/cooldown", {}, "?email=" + encodeURIComponent(email))).resolves.toMatchObject({
+      body: { data: { email, can_send: false } }
+    });
+  });
+
   it("binds once to the requesting account, enforces cooldown and refuses a replay", async () => {
     const email = "learner@example.invalid";
     await call(1, "email/send-verification", { email: email.toUpperCase() });
