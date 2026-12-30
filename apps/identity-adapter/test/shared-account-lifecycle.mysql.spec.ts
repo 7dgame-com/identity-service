@@ -69,7 +69,8 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared accou
       "(3,'writer','change@example.invalid',1,?), (4,'reader','reset@example.invalid',1,NULL)," +
       "(5,'inactive','inactive@example.invalid',1,NULL), (6,'member','race@example.invalid',1,NULL)," +
       "(7,'guest',NULL,NULL,NULL), (8,'parent','parallel-reset@example.invalid',1,NULL)," +
-      "(9,'sender','expired@example.invalid',1,NULL), (10,'tester','lock-reset@example.invalid',1,NULL)",
+      "(9,'sender','expired@example.invalid',1,NULL), (10,'tester','lock-reset@example.invalid',1,NULL)," +
+      "(11,'language','lang-change@example.invalid',1,NULL), (12,'locale','lang-reset@example.invalid',1,NULL)",
       [await hashLegacyPassword(original)]);
     await db.query("UPDATE user SET status=0 WHERE id=5");
     for (const prefix of ["LEGACY_DB", "LEGACY_WRITE_DB", "IDENTITY_DB"]) {
@@ -185,6 +186,22 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared accou
     await expect(call(7, "email/cooldown", {}, "?email=" + encodeURIComponent(email))).resolves.toMatchObject({
       body: { data: { email, can_send: false } }
     });
+  });
+
+  it.each([
+    ["email/send-verification", 7, "lang-verify@example.invalid"],
+    ["email/send-change-confirmation", 11, "lang-change@example.invalid"],
+    ["password/request-reset", null, "lang-reset@example.invalid"]
+  ] as const)("rejects an undeliverable locale before reserving %s", async (route, id, email) => {
+    await expect(call(id, route, { email, locale: "zh_cn" })).rejects.toMatchObject({
+      status: 400, response: { error: { code: "VALIDATION_ERROR", details: { locale: ["locale 必须为完整格式，如 en-US"] } } }
+    });
+    expect(mail).not.toHaveBeenCalled();
+    const table = id === null ? "password_reset_challenges" : "email_verification_challenges";
+    const [rows] = await db.execute("SELECT id FROM " + table + " WHERE email=?", [email]);
+    expect(rows).toEqual([]);
+    await expect(call(id, route, { email, locale: "zh-CN" })).resolves.toMatchObject({ status: 200 });
+    expect(mail).toHaveBeenCalledTimes(1);
   });
 
   it("binds once to the requesting account, enforces cooldown and refuses a replay", async () => {

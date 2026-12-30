@@ -1,6 +1,6 @@
 import { HttpException, Injectable, ServiceUnavailableException, UnauthorizedException } from "@nestjs/common";
 import { z } from "zod";
-import { codeField, deliveryFields, emailField } from "./account-fields.js";
+import { codeField, confirmationDeliveryFields, deliveryFields, emailField } from "./account-fields.js";
 import { AccountEmailRepository, EmailUserProfile, NativeEmailError, normalizeEmail } from "./account-email.repository.js";
 import { loadConfig } from "./config.js";
 import { EmailChangeTokenError, EmailChangeTokenRepository } from "./email-change-token.repository.js";
@@ -22,9 +22,7 @@ const verifyEmailSchema = z.object({
   change_token: z.string({ error: "改绑确认令牌必须是字符串" }).trim().optional()
 });
 
-const sendChangeConfirmationSchema = z.object({
-  ...deliveryFields
-});
+const sendChangeConfirmationSchema = z.object(confirmationDeliveryFields);
 
 const verifyChangeConfirmationSchema = z.object({
   code: codeField
