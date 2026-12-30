@@ -45,8 +45,8 @@ function identityShadowInputFromRecord(
   return {
     identityUserId: "legacy:" + legacyUserId,
     legacyUserId,
-    username: stringField(record, ["username", "name", "account"]),
-    email: stringField(record, ["email"]),
+    username: accountText(returned, record, "username"),
+    email: accountText(returned, record, "email"),
     status,
     ...(patch ? { patch } : {}),
     metadata: {
@@ -62,13 +62,7 @@ function identityShadowInputFromRecord(
 function managedProfileFields(route: PluginUserWriteRoute, record: UserReceipt["submitted"], returned: UserReceipt["returned"]) {
   const fields: Record<string, unknown> = {};
   if (route === "delete-user") return fields;
-  // Compact batch receipts have no nickname. Match the account conversion
-  // there, but use the authoritative value when the server returns one.
-  if (Object.hasOwn(returned, "nickname")) {
-    fields.legacyNickname = typeof returned.nickname === "string" ? returned.nickname : null;
-  } else if (Object.hasOwn(record, "nickname")) {
-    fields.legacyNickname = typeof record.nickname === "string" ? record.nickname.trim() || null : null;
-  }
+  if (Object.hasOwn(record, "nickname")) fields.legacyNickname = accountText(returned, record, "nickname");
   for (const [key, field] of [["created_at", "legacyCreatedAt"], ["updated_at", "legacyUpdatedAt"]]) {
     const raw = returned[key];
     const value = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
@@ -93,7 +87,16 @@ function statusForRoute(route: PluginUserWriteRoute, submitted: unknown, returne
   return identityAccountStatus(numeric);
 }
 
-function stringField(record: Record<string, unknown>, keys: string[]): string | null {
+function accountText(
+  returned: UserReceipt["returned"], record: UserReceipt["submitted"], field: "username" | "email" | "nickname"
+): string | null {
+  // The writer compares email byte-for-byte before clearing verification.
+  // Normalize only the fallback for a compact or historical receipt.
+  if (Object.hasOwn(returned, field)) {
+    const value = returned[field];
+    return typeof value === "string" ? value : null;
+  }
+  const keys = field === "username" ? ["username", "name", "account"] : [field];
   for (const key of keys) {
     const value = record[key];
     if (typeof value === "string" && value.trim() !== "") {

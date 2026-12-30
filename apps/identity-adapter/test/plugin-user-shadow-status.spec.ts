@@ -2,6 +2,36 @@ import { describe, expect, it } from "vitest";
 import { planPluginUserIdentityShadow } from "../src/plugin-user-write-identity-shadow.js";
 
 describe("plugin account status projection", () => {
+  it("copies confirmed identifiers without manufacturing an email change", () => {
+    const { writes } = planPluginUserIdentityShadow({
+      route: "update-user", requestBody: { id: 7, email: "user@example.test" }, legacyStatus: 200,
+      legacyBody: { code: 0, data: { id: 7, username: "  学员 ", email: " user@example.test  " } }
+    });
+    expect(writes[0]).toMatchObject({
+      username: "  学员 ", email: " user@example.test  ", patch: { username: true, email: true }
+    });
+  });
+
+  it("respects explicit nulls instead of copying submitted aliases", () => {
+    const { writes } = planPluginUserIdentityShadow({
+      route: "update-user", legacyStatus: 200,
+      requestBody: { id: 7, name: "alias", account: "fallback", email: "old@example.test", nickname: "old" },
+      legacyBody: { data: { id: 7, username: null, email: null, nickname: null } }
+    });
+    expect(writes[0]).toMatchObject({ username: null, email: null, metadata: { legacyNickname: null } });
+  });
+
+  it("uses submitted text only when a compact receipt omits the field", () => {
+    const { writes } = planPluginUserIdentityShadow({
+      route: "batch-create-users", legacyStatus: 200,
+      requestBody: { users: [{ username: " one ", email: " one@example.test " }, { username: " two ", email: "stale" }] },
+      legacyBody: { data: { results: [
+        { id: 7, index: 0, success: true }, { id: 8, index: 1, username: "two", email: null, success: true }
+      ] } }
+    });
+    expect(writes.map(row => [row.username, row.email])).toEqual([["one", "one@example.test"], ["two", null]]);
+  });
+
   it("takes nickname and timestamps from the confirmed account without trusting submitted timestamps", () => {
     const plan = planPluginUserIdentityShadow({
       route: "update-user", requestBody: { id: 7, nickname: "raw", created_at: 8, updated_at: 9 }, legacyStatus: 200,
