@@ -39,7 +39,8 @@ describe("historical account rows", () => {
     const conn = fixture(phase);
     const reader = new LegacyIdentityReader();
     await reader.getUserById(17);
-    const [sql] = conn.query.mock.calls[0];
+    const sql = conn.query.mock.calls.find(([text]) => text.includes("user_info ui"))?.[0] ?? "";
+    expect(sql).toContain("user_info ui");
     expect(/ORDER BY ui\.id ASC\s+LIMIT 1/.test(sql)).toBe(phase !== "off");
     await reader.onModuleDestroy();
   });

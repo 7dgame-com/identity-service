@@ -74,6 +74,32 @@ describe("legacy profile reconciliation reads", () => {
 });
 
 describe("legacy user list batch reads", () => {
+  it.each(["detail", "cursor", "organization"])("reads %s and its relations on one connection", async kind => {
+    const { reader, events, pool, calls } = fixture([1, 2]);
+    const rows = kind === "detail" ? [await reader.getUserById(1)] : kind === "cursor"
+      ? await reader.listUsers({ afterId: 0, limit: 20 }) : await reader.listUsersByOrganization(8);
+    expect(rows[0]).toMatchObject({ id: 1, userInfo: { first: 1 }, roles: ["manager", "user"] });
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(pool.getConnection).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([
+      "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+      ...calls.map(() => "read"), "commit", "release"
+    ]);
+  });
+
+  it("returns a missing user without asking for roles or optional organization tables", async () => {
+    const { reader, calls, events } = fixture([7], { missing: 7 });
+    await expect(reader.getUserById(7)).resolves.toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(events.slice(-2)).toEqual(["commit", "release"]);
+  });
+
+  it("rolls back a failed detail and releases the connection", async () => {
+    const { reader, events } = fixture([1], { fail: true });
+    await expect(reader.getUserById(1)).rejects.toThrow("fixture membership failure");
+    expect(events.slice(-2)).toEqual(["rollback", "release"]);
+  });
+
   it("rolls the managed page back if a relation read fails", async () => {
     const { reader, events, pool } = fixture([1, 2], { fail: true });
     await expect(reader.listManagedUsers({ page: 1, pageSize: 20 })).rejects.toThrow("fixture membership failure");

@@ -19,7 +19,7 @@ export function legacyProfileInfo(firstProfile: boolean): string {
 export async function legacyUserBatch(
   ids: number[],
   read: ReadRows,
-  options: { firstProfile: boolean; includeOrganizations: boolean }
+  options: { firstProfile: boolean; includeOrganizations: () => Promise<boolean> }
 ): Promise<ProfileRows[]> {
   if (!ids.length) return [];
   const rows = await read(
@@ -46,7 +46,7 @@ export async function legacyUserBatch(
     profiles.get(String(userId))?.roles.push({ role, type });
   }
 
-  if (options.includeOrganizations) {
+  if (await options.includeOrganizations()) {
     const memberships = await read(
       `SELECT uo.user_id AS userId, o.id, o.name, o.title,
               o.created_at AS createdAt, o.updated_at AS updatedAt

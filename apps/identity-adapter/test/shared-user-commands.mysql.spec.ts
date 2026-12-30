@@ -381,6 +381,21 @@ describe.runIf(process.env.IDENTITY_SHARED_COMMANDS_MYSQL === "1")("shared ident
     }
   });
 
+  it("returns the same account, earliest profile, roles and memberships in all legacy projections", async () => {
+    const reader = new LegacyIdentityReader();
+    try {
+      const user = await reader.getUserById(6);
+      expect(user).toMatchObject({ id: 6, roles: ["user"], userInfo: { original: 101 }, organizations: [{ id: 1 }] });
+      expect(await reader.listUsers({ afterId: 5, limit: 1 })).toEqual([user]);
+      const members = await reader.listUsersByOrganization(1);
+      expect(members.map(row => row.id)).toEqual([3, 4, 6]);
+      expect(members.at(-1)).toEqual(user);
+      const page = await reader.listManagedUsers({ page: 1, pageSize: 10, sort: "id", order: "asc" });
+      expect(page.users.find(row => row.id === 6)).toEqual(user);
+      expect(await reader.getUserById(1000)).toBeNull();
+    } finally { await reader.onModuleDestroy(); }
+  });
+
   it("reconciles one profile per account for both explicit IDs and cursor pages", async () => {
     const reader = new LegacyIdentityReader();
     try {

@@ -65,11 +65,6 @@ export interface LegacyUserReadModel {
   source: "legacy";
 }
 
-interface LegacyRoleAssignmentRow extends RowDataPacket {
-  role: unknown;
-  type: unknown;
-}
-
 export interface LegacyUserCredential {
   id: number;
   username: string | null;
@@ -225,34 +220,11 @@ export class LegacyIdentityReader implements OnModuleDestroy {
   }
 
   async getUserById(id: number): Promise<LegacyUserReadModel | null> {
-    if (!this.pool) {
-      return null;
-    }
-
-    const users = await this.query<RowDataPacket[]>(
-      `SELECT u.id, u.username, u.email, u.status, u.nickname,
-              u.email_verified_at AS emailVerifiedAt,
-              u.created_at AS createdAt,
-              u.updated_at AS updatedAt,
-              ui.info AS userInfo
-         FROM user u
-    LEFT JOIN user_info ui ON ui.user_id = u.id
-        WHERE u.id = ?${this.config.sharedWritePhase !== "off" ? " ORDER BY ui.id ASC" : ""}
-        LIMIT 1`,
-      [id]
-    );
-
-    if (users.length === 0) {
-      return null;
-    }
-
-    const user = users[0];
-    const [roles, organizations] = await Promise.all([
-      this.getUserRoles(id),
-      this.getUserOrganizations(id)
-    ]);
-
-    return normalizeUser(user, roles, organizations);
+    if (!this.pool) return null;
+    return this.withLegacySnapshot(async read => {
+      const [user] = await this.readUserList([id], read);
+      return user ?? null;
+    });
   }
 
   async getUserCredentialByUsername(username: string): Promise<LegacyUserCredential | null> {
@@ -283,11 +255,18 @@ export class LegacyIdentityReader implements OnModuleDestroy {
     };
   }
 
-  private async readUserList(ids: number[], read: ReadRows = this.query.bind(this)): Promise<LegacyUserReadModel[]> {
+  private async readUserList(ids: number[], read: ReadRows): Promise<LegacyUserReadModel[]> {
     if (!ids.length) return [];
+    // Missing accounts need no schema checks. Share one decision across all
+    // batches of this request, without caching it on the reader or pool.
+    let organizationTablesPresent: boolean | undefined;
     const options = {
       firstProfile: this.config.sharedWritePhase !== "off",
-      includeOrganizations: await this.tableExists("organization", read) && await this.tableExists("user_organization", read)
+      includeOrganizations: async () => {
+        organizationTablesPresent ??= await this.tableExists("organization", read)
+          && await this.tableExists("user_organization", read);
+        return organizationTablesPresent;
+      }
     };
     const users: LegacyUserReadModel[] = [];
     // Management pages contain at most 100 users. Cursor and organization
@@ -322,36 +301,34 @@ export class LegacyIdentityReader implements OnModuleDestroy {
   }
 
   async listUsers(input: LegacyUserListInput): Promise<LegacyUserReadModel[]> {
-    if (!this.pool) {
-      return [];
-    }
-
+    if (!this.pool) return [];
     const safeLimit = Math.max(1, Math.min(input.limit, 5000));
-    const rows = await this.query<RowDataPacket[]>(
-      `SELECT id
-         FROM user
-        WHERE id > ?
-        ORDER BY id ASC
-        LIMIT ${safeLimit}`,
-      [input.afterId]
-    );
-
-    return this.readUserList(rows.map(row => Number(row.id)));
+    return this.withLegacySnapshot(async read => {
+      const rows = await read(
+        `SELECT id
+           FROM user
+          WHERE id > ?
+          ORDER BY id ASC
+          LIMIT ${safeLimit}`,
+        [input.afterId]
+      );
+      return this.readUserList(rows.map(row => Number(row.id)), read);
+    });
   }
 
   async listUsersByOrganization(organizationId: number): Promise<LegacyUserReadModel[]> {
-    if (!this.pool || !(await this.tableExists("user_organization"))) {
-      return [];
-    }
-
-    const rows = await this.query<RowDataPacket[]>(
-      `SELECT user_id AS userId
-         FROM user_organization
-        WHERE organization_id = ?
-        ORDER BY user_id ASC`,
-      [organizationId]
-    );
-    return this.readUserList(rows.map(row => Number(row.userId)));
+    if (!this.pool) return [];
+    return this.withLegacySnapshot(async read => {
+      if (!(await this.tableExists("user_organization", read))) return [];
+      const rows = await read(
+        `SELECT user_id AS userId
+           FROM user_organization
+          WHERE organization_id = ?
+          ORDER BY user_id ASC`,
+        [organizationId]
+      );
+      return this.readUserList(rows.map(row => Number(row.userId)), read);
+    });
   }
 
   async readOrganizationCandidateSourceSnapshot(): Promise<LegacyOrganizationCandidateSourceSnapshot> {
@@ -615,37 +592,6 @@ export class LegacyIdentityReader implements OnModuleDestroy {
       connectionLimit: 5,
       namedPlaceholders: false
     });
-  }
-
-  private async getUserRoles(userId: number): Promise<string[]> {
-    const rows = await this.query<LegacyRoleAssignmentRow[]>(
-      `SELECT aa.item_name AS role, ai.type AS type
-         FROM auth_assignment aa
-         JOIN auth_item ai ON ai.name = aa.item_name
-        WHERE aa.user_id = ?
-          AND ai.type = 1
-        ORDER BY aa.item_name ASC`,
-      [String(userId)]
-    );
-
-    return legacyRoleNamesFromAssignments(rows);
-  }
-
-  private async getUserOrganizations(userId: number): Promise<LegacyOrganization[]> {
-    if (!(await this.tableExists("organization")) || !(await this.tableExists("user_organization"))) {
-      return [];
-    }
-
-    const rows = await this.query<RowDataPacket[]>(
-      `SELECT o.id, o.name, o.title, o.created_at AS createdAt, o.updated_at AS updatedAt
-         FROM organization o
-   INNER JOIN user_organization uo ON uo.organization_id = o.id
-        WHERE uo.user_id = ?
-        ORDER BY o.title ASC, o.id ASC`,
-      [userId]
-    );
-
-    return rows.map(normalizeOrganization);
   }
 
   private async tableExists(tableName: string, read: ReadRows = this.query.bind(this)): Promise<boolean> {
